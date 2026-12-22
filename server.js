@@ -5,7 +5,7 @@ import { GoogleGenAI } from "@google/genai";
 dotenv.config();
 
 const app = express();
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "15mb" }));
 
 const PORT = process.env.PORT || 3001;
 
@@ -74,6 +74,65 @@ User question: ${message.trim()}
   } catch (error) {
     console.error("Chat API error:", error.message);
     res.status(500).json({ error: "Assistant request failed. Please try again." });
+  }
+});
+
+
+app.post("/api/analyze-label", async (req, res) => {
+  try {
+    const { front, back } = req.body ?? {};
+
+    if (!front && !back) {
+      return res.status(400).json({ error: "Upload at least one label image." });
+    }
+
+    const parts = [{
+      text: `You are a packaged food label OCR extractor. Read ALL visible text carefully from the provided front and/or back package images.
+Separate side-by-side columns properly (do NOT mix Ingredients with Manufacturer or Nutrition).
+Preserve exact decimal points (e.g. 6.3 g, not 63 g).
+Return ONLY valid JSON with these exact keys (use "Not Detected" if not visible):
+{
+  "productName": "", "brandName": "", "netWeight": "", "servingSize": "",
+  "vegNonVeg": "", "claims": "", "mrp": "", "batchNo": "",
+  "mfgDate": "", "expiryDate": "", "fssai": "", "energy": "",
+  "protein": "", "carbohydrates": "", "totalSugar": "", "addedSugar": "",
+  "dietaryFiber": "", "totalFat": "", "saturatedFat": "", "transFat": "",
+  "cholesterol": "", "sodium": "", "allergens": "", "ingredients": "",
+  "manufacturer": "", "customerCare": "", "storage": ""
+}`
+    }];
+
+    for (const image of [front, back]) {
+      if (!image) continue;
+
+      if (
+        typeof image.data !== "string" ||
+        !image.data ||
+        !image.mimeType?.startsWith("image/")
+      ) {
+        return res.status(400).json({ error: "Invalid image data." });
+      }
+
+      parts.push({
+        inlineData: {
+          data: image.data,
+          mimeType: image.mimeType
+        }
+      });
+    }
+
+    const response = await ai.models.generateContent({
+      model: "gemini-3.5-flash-lite",
+      contents: [{ role: "user", parts }],
+      config: { responseMimeType: "application/json" }
+    });
+
+    const parsed = JSON.parse(response.text);
+
+    res.json({ data: parsed });
+  } catch (error) {
+    console.error("Label OCR API error:", error.message);
+    res.status(500).json({ error: "Label extraction failed. Please try again." });
   }
 });
 

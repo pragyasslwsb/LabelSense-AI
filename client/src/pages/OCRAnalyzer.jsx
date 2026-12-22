@@ -1,5 +1,4 @@
-import React, { useState, useEffect, useMemo } from "react";
-import { GoogleGenAI } from "@google/genai";
+﻿import React, { useState, useEffect, useMemo } from "react";
 import "./OCRAnalyzer.css";
 import FoodAssistant from "../components/FoodAssistant";
 
@@ -17,7 +16,7 @@ const ALL_COLUMNS = [
   ["servingSize", "Serving Size"],
   ["vegNonVeg", "Veg / Non-Veg"],
   ["claims", "Claims"],
-  ["mrp", "MRP (₹)"],
+  ["mrp", "MRP (â‚¹)"],
   ["batchNo", "Batch / Lot No"],
   ["mfgDate", "Mfg / Pkd Date"],
   ["expiryDate", "Expiry / Best Before"],
@@ -161,7 +160,7 @@ export default function OCRAnalyzer({ front, back, demoData = null }) {
         total: ALL_COLUMNS.length,
         score: Math.round((detected / ALL_COLUMNS.length) * 100),
       });
-      setStatus("Sample demo loaded — values are illustrative only.");
+      setStatus("Sample demo loaded â€” values are illustrative only.");
       return;
     }
 
@@ -170,12 +169,6 @@ export default function OCRAnalyzer({ front, back, demoData = null }) {
   }, [front, back, demoData]);
 
   const handleAnalyze = async () => {
-    const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
-    if (!apiKey) {
-      setIsError(true);
-      setStatus("Error: .env file mein VITE_GEMINI_API_KEY add karein.");
-      return;
-    }
     if (!front && !back) return;
 
     setLoading(true);
@@ -184,55 +177,24 @@ export default function OCRAnalyzer({ front, back, demoData = null }) {
     setStatus("AI Vision se labels read ho rahe hain...");
 
     try {
-      const ai = new GoogleGenAI({ apiKey });
-      const parts = [
-        {
-          text: `You are a packaged food label OCR extractor. Read ALL visible text carefully from the provided front and/or back package images.
-Separate side-by-side columns properly (do NOT mix Ingredients with Manufacturer or Nutrition).
-Preserve exact decimal points (e.g. 6.3 g, not 63 g).
-Return ONLY valid JSON with these exact keys (use "Not Detected" if not visible):
-{
-  "productName": "",
-  "brandName": "",
-  "netWeight": "",
-  "servingSize": "",
-  "vegNonVeg": "",
-  "claims": "",
-  "mrp": "",
-  "batchNo": "",
-  "mfgDate": "",
-  "expiryDate": "",
-  "fssai": "",
-  "energy": "",
-  "protein": "",
-  "carbohydrates": "",
-  "totalSugar": "",
-  "addedSugar": "",
-  "dietaryFiber": "",
-  "totalFat": "",
-  "saturatedFat": "",
-  "transFat": "",
-  "cholesterol": "",
-  "sodium": "",
-  "allergens": "",
-  "ingredients": "",
-  "manufacturer": "",
-  "customerCare": "",
-  "storage": ""
-}`,
-        },
-      ];
+      const payload = {};
 
-      if (front) parts.push(await fileToInlinePart(front));
-      if (back) parts.push(await fileToInlinePart(back));
+      if (front) payload.front = await fileToInlinePart(front).then(p => p.inlineData);
+      if (back) payload.back = await fileToInlinePart(back).then(p => p.inlineData);
 
-      const response = await ai.models.generateContent({
-        model: "gemini-3.5-flash-lite",
-        contents: [{ role: "user", parts }],
-        config: { responseMimeType: "application/json" },
+      const response = await fetch("/api/analyze-label", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
       });
 
-      const parsed = JSON.parse(response.text);
+      const body = await response.json();
+
+      if (!response.ok) {
+        throw new Error(body.error || "Label extraction failed.");
+      }
+
+      const parsed = body.data;
       const detected = ALL_COLUMNS.filter(([k]) => hasVal(parsed[k])).length;
 
       setResult({
@@ -250,7 +212,6 @@ Return ONLY valid JSON with these exact keys (use "Not Detected" if not visible)
       setLoading(false);
     }
   };
-
   const handleDownloadCsv = () => {
     if (!result) return;
     const headers = ALL_COLUMNS.map(([, label]) => `"${label}"`).join(",");
@@ -308,7 +269,7 @@ Return ONLY valid JSON with these exact keys (use "Not Detected" if not visible)
         <div className="fi-stack">
           {demoData && (
             <div className="fi-demo-banner">
-              <strong>✦ DEMO MODE — SAMPLE PRODUCT</strong>
+              <strong>âœ¦ DEMO MODE â€” SAMPLE PRODUCT</strong>
               <span>
                 This is fictional illustrative data for demonstration.
                 It is not an actual scanned package or verified label.
@@ -336,11 +297,11 @@ Return ONLY valid JSON with these exact keys (use "Not Detected" if not visible)
                   <div className="fi-demo-product-images">
                     <div className="fi-demo-image-item">
                       <img src="/demo/demo-chips-front.svg" alt="Fictional sample chips packet front" />
-                      <span>FRONT — SAMPLE</span>
+                      <span>FRONT â€” SAMPLE</span>
                     </div>
                     <div className="fi-demo-image-item">
                       <img src="/demo/demo-chips-back.svg" alt="Fictional sample chips packet back" />
-                      <span>BACK — SAMPLE</span>
+                      <span>BACK â€” SAMPLE</span>
                     </div>
                   </div>
                 ) : frontPreviewUrl ? (
@@ -495,4 +456,5 @@ Return ONLY valid JSON with these exact keys (use "Not Detected" if not visible)
     </div>
   );
 }
+
 
