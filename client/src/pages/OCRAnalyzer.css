@@ -1,0 +1,542 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+
+.fi-root {
+  width: 100%;
+  margin-top: 24px;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  color: #f1f5f9;
+  -webkit-font-smoothing: antialiased;
+  box-sizing: border-box;
+}
+
+.fi-root *, .fi-root *::before, .fi-root *::after {
+  box-sizing: border-box;
+}
+
+/* ---------- Action Toolbar ---------- */
+.fi-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 14px 18px;
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  margin-bottom: 20px;
+}
+
+.fi-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.fi-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 18px;
+  border-radius: 10px;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: all 0.15s ease;
+}
+
+.fi-btn-primary {
+  background: #10b981;
+  color: #022c22;
+}
+
+.fi-btn-primary:hover:not(:disabled) {
+  background: #34d399;
+  transform: translateY(-1px);
+}
+
+.fi-btn-primary:disabled {
+  background: #1e293b;
+  color: #64748b;
+  border-color: rgba(148, 163, 184, 0.12);
+  cursor: not-allowed;
+}
+
+.fi-btn-outline {
+  background: transparent;
+  color: #cbd5e1;
+  border-color: rgba(148, 163, 184, 0.25);
+}
+
+.fi-btn-outline:hover {
+  background: rgba(148, 163, 184, 0.1);
+  color: #f8fafc;
+}
+
+.fi-status {
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 5px 12px;
+  border-radius: 999px;
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.25);
+}
+
+.fi-status.is-error {
+  color: #f87171;
+  background: rgba(239, 68, 68, 0.1);
+  border-color: rgba(239, 68, 68, 0.25);
+}
+
+.fi-spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(2, 44, 34, 0.25);
+  border-top-color: #022c22;
+  border-radius: 50%;
+  animation: fi-spin 0.65s linear infinite;
+}
+
+@keyframes fi-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* ---------- Cards Stack ---------- */
+.fi-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.fi-card {
+  background: rgba(15, 23, 42, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  border-radius: 16px;
+  padding: 20px 22px;
+  transition: border-color 0.15s ease;
+}
+
+.fi-card:hover {
+  border-color: rgba(148, 163, 184, 0.28);
+}
+
+.fi-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+}
+
+.fi-card-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.fi-icon-badge {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(16, 185, 129, 0.12);
+  color: #34d399;
+  flex-shrink: 0;
+}
+
+.fi-icon-badge.warn {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fbbf24;
+}
+
+.fi-card-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+.fi-card-subtitle {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: #64748b;
+}
+
+/* ---------- Badges ---------- */
+.fi-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  background: rgba(30, 41, 59, 0.9);
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.fi-badge.accent {
+  background: rgba(16, 185, 129, 0.12);
+  color: #34d399;
+  border-color: rgba(16, 185, 129, 0.25);
+}
+
+.fi-badge.veg {
+  background: rgba(34, 197, 94, 0.12);
+  color: #4ade80;
+  border-color: rgba(34, 197, 94, 0.3);
+}
+
+.fi-badge.nonveg {
+  background: rgba(239, 68, 68, 0.12);
+  color: #f87171;
+  border-color: rgba(239, 68, 68, 0.3);
+}
+
+.fi-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+/* ---------- Product Overview ---------- */
+.fi-overview-body {
+  display: flex;
+  gap: 18px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.fi-product-thumb {
+  width: 88px;
+  height: 88px;
+  border-radius: 10px;
+  object-fit: cover;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  background: #0f172a;
+  flex-shrink: 0;
+}
+
+.fi-overview-info {
+  flex: 1;
+  min-width: 220px;
+}
+
+.fi-brand-eyebrow {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #34d399;
+  margin-bottom: 4px;
+}
+
+.fi-product-name {
+  margin: 0 0 10px;
+  font-size: 20px;
+  font-weight: 700;
+  color: #f8fafc;
+  letter-spacing: -0.015em;
+}
+
+.fi-meta-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.fi-claims-row {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(148, 163, 184, 0.1);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.fi-claims-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: #64748b;
+}
+
+/* ---------- Nutrition Grid ---------- */
+.fi-nutrition-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 960px) {
+  .fi-nutrition-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .fi-nutrition-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+.fi-nutri-mini {
+  background: rgba(2, 6, 23, 0.45);
+  border: 1px solid rgba(148, 163, 184, 0.1);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fi-nutri-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: #94a3b8;
+}
+
+.fi-nutri-value {
+  font-size: 17px;
+  font-weight: 700;
+  color: #f8fafc;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Ingredients ---------- */
+.fi-ingredients-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.fi-chip {
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  background: rgba(30, 41, 59, 0.75);
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.fi-raw-box {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: rgba(2, 6, 23, 0.45);
+  border: 1px solid rgba(148, 163, 184, 0.1);
+  font-size: 13px;
+  line-height: 1.6;
+  color: #94a3b8;
+}
+
+.fi-raw-box strong {
+  color: #e2e8f0;
+  font-weight: 600;
+}
+
+/* ---------- Allergens ---------- */
+.fi-card.is-warning {
+  border-color: rgba(245, 158, 11, 0.3);
+  background: rgba(245, 158, 11, 0.06);
+}
+
+.fi-allergen-text {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: #fbbf24;
+  line-height: 1.5;
+}
+
+.fi-allergen-empty {
+  margin: 0;
+  font-size: 13px;
+  color: #64748b;
+}
+
+/* ---------- Packaging Details ---------- */
+.fi-details-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.fi-detail-tile {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: rgba(2, 6, 23, 0.45);
+  border: 1px solid rgba(148, 163, 184, 0.1);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fi-detail-tile.is-wide {
+  grid-column: 1 / -1;
+}
+
+.fi-detail-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #64748b;
+}
+
+.fi-detail-value {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: #f1f5f9;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+/* FoodLense AI - unified result dashboard theme */
+.food-app .fi-root {
+  --fi-bg: var(--surface);
+  --fi-tile: var(--surface2);
+  --fi-text: var(--text);
+  --fi-muted: var(--muted);
+  --fi-border: var(--border);
+  color: var(--fi-text);
+  font-family: 'DM Sans', sans-serif;
+}
+
+.food-app .fi-card,
+.food-app .fi-toolbar {
+  background: var(--fi-bg);
+  border: 1px solid var(--fi-border);
+  border-radius: 20px;
+  box-shadow: 0 12px 35px rgba(0,0,0,.07);
+  padding: 23px;
+}
+
+.food-app .fi-card-title,
+.food-app .fi-product-name,
+.food-app .fi-detail-value,
+.food-app .fi-nutri-value {
+  color: var(--fi-text);
+}
+
+.food-app .fi-card-subtitle,
+.food-app .fi-nutri-label,
+.food-app .fi-detail-label,
+.food-app .fi-allergen-empty {
+  color: var(--fi-muted);
+}
+
+.food-app .fi-nutri-mini,
+.food-app .fi-detail-tile,
+.food-app .fi-raw-box {
+  background: var(--fi-tile);
+  border-color: var(--fi-border);
+  border-radius: 13px;
+}
+
+.food-app .fi-chip {
+  background: var(--fi-tile);
+  border-color: var(--fi-border);
+  color: var(--fi-text);
+  border-radius: 30px;
+}
+
+.food-app .fi-badge.accent,
+.food-app .fi-btn-primary {
+  background: rgba(89,190,91,.17);
+  color: var(--green);
+  border-color: rgba(89,190,91,.3);
+}
+
+.food-app .fi-btn {
+  border-radius: 12px;
+  min-height: 42px;
+}
+
+.food-app .fi-card:hover {
+  border-color: var(--green);
+  transform: translateY(-2px);
+  transition: .25s;
+}
+
+.food-app .fi-icon-badge {
+  border-radius: 12px;
+}
+
+.food-app .fi-card.is-warning {
+  background: var(--fi-bg);
+  border-color: rgba(237,170,65,.45);
+}
+
+@media(max-width:600px) {
+  .food-app .fi-card,
+  .food-app .fi-toolbar {
+    padding: 17px;
+  }
+  .food-app .fi-nutrition-grid {
+    grid-template-columns: repeat(2,minmax(0,1fr));
+  }
+}
+
+/* ---------- Live Demo Notice ---------- */
+.fi-demo-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 15px 18px;
+  margin-bottom: 18px;
+  border: 1px solid rgba(16, 185, 129, 0.4);
+  border-radius: 14px;
+  background: rgba(16, 185, 129, 0.09);
+  color: #a7f3d0;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.fi-demo-banner strong {
+  color: #34d399;
+  letter-spacing: 0.04em;
+  font-size: 12px;
+}
+
+/* Demo packet image previews */
+.fi-demo-product-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: flex-start;
+}
+
+.fi-demo-image-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  width: 125px;
+}
+
+.fi-demo-image-item img {
+  display: block;
+  width: 125px;
+  height: 155px;
+  object-fit: contain;
+  padding: 5px;
+  border: 1px solid rgba(148,163,184,.2);
+  border-radius: 12px;
+  background: #fff;
+}
+
+.fi-demo-image-item span {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: .07em;
+  color: #34d399;
+}

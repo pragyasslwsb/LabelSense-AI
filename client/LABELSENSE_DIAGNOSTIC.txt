@@ -1,0 +1,2002 @@
+﻿
+
+========== src\lib\ocr.js ==========
+import { createWorker } from "tesseract.js";
+
+const RECOGNITION_MODES = [
+  { name: "single-block", value: "6" },
+  { name: "automatic", value: "3" },
+  { name: "sparse-text", value: "11" },
+];
+
+function clampConfidence(value) {
+  return Number.isFinite(value) && value >= 0 ? Math.max(0, Math.min(1, value / 100)) : null;
+}
+
+async function preprocessImage(file) {
+  const bitmap = await createImageBitmap(file);
+  const longSide = Math.max(bitmap.width, bitmap.height);
+  const scale = longSide >= 2000
+    ? (longSide > 3000 ? 2400 / longSide : 1)
+    : Math.min(3, 2400 / longSide);
+  const width = Math.max(1, Math.round(bitmap.width * scale));
+  const height = Math.max(1, Math.round(bitmap.height * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  if (!context) {
+    bitmap.close();
+    throw new Error("Image preprocessing is unavailable in this browser.");
+  }
+
+  context.drawImage(bitmap, 0, 0, width, height);
+  bitmap.close();
+  const image = context.getImageData(0, 0, width, height);
+  for (let index = 0; index < image.data.length; index += 4) {
+    const gray = image.data[index] * 0.299 + image.data[index + 1] * 0.587 + image.data[index + 2] * 0.114;
+    const adjusted = Math.max(0, Math.min(255, (gray - 128) * 1.08 + 128));
+    image.data[index] = adjusted;
+    image.data[index + 1] = adjusted;
+    image.data[index + 2] = adjusted;
+  }
+  context.putImageData(image, 0, 0);
+  return canvas;
+}
+
+function collectLayout(blocks) {
+  const lines = [];
+  const words = [];
+
+  for (const block of blocks || []) {
+    for (const paragraph of block.paragraphs || []) {
+      for (const line of paragraph.lines || []) {
+        const lineIndex = lines.length;
+        lines.push({
+          text: line.text,
+          bbox: line.bbox,
+          confidence: clampConfidence(line.confidence),
+          index: lineIndex,
+        });
+        for (const word of line.words || []) {
+          words.push({
+            text: word.text,
+            bbox: word.bbox,
+            confidence: clampConfidence(word.confidence),
+            lineIndex,
+          });
+        }
+      }
+    }
+  }
+
+  return { lines, words };
+}
+
+function scoreResult(words) {
+  const validWords = words.filter((word) => /[a-z0-9]{2,}/i.test(word.text || ""));
+  const confidenceValues = validWords.map((word) => word.confidence).filter(Number.isFinite);
+  const meanConfidence = confidenceValues.length
+    ? confidenceValues.reduce((sum, confidence) => sum + confidence, 0) / confidenceValues.length
+    : 0;
+  return meanConfidence * Math.sqrt(validWords.length);
+}
+
+export async function createOcrWorker(onProgress = () => {}) {
+  let activeModeIndex = 0;
+  const worker = await createWorker("eng", 1, {
+    logger: (message) => {
+      if (message.status === "recognizing text") {
+        onProgress((activeModeIndex + message.progress) / RECOGNITION_MODES.length);
+      }
+    },
+  });
+
+  return {
+    async recognize(file) {
+      const image = await preprocessImage(file);
+      let bestResult = null;
+      let bestScore = -1;
+
+      for (let index = 0; index < RECOGNITION_MODES.length; index += 1) {
+        activeModeIndex = index;
+        const mode = RECOGNITION_MODES[index];
+        await worker.setParameters({
+          tessedit_pageseg_mode: mode.value,
+          preserve_interword_spaces: "1",
+        });
+        const { data } = await worker.recognize(image, {}, { blocks: true });
+        const { lines, words } = collectLayout(data.blocks);
+        const score = scoreResult(words);
+        if (score > bestScore) {
+          bestScore = score;
+          bestResult = {
+            text: data.text || "",
+            lines,
+            words,
+            overallConfidence: clampConfidence(data.confidence),
+            selectedMode: mode.name,
+          };
+        }
+      }
+
+      return bestResult;
+    },
+    terminate: () => worker.terminate(),
+  };
+}
+
+// === POWERSHELL_OCR_MIN_WORDS_GUARD ===
+export function pickBestOcrCandidate(candidates = []) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+  const scored = candidates.map((c) => {
+    const text = String(c?.text || "").trim();
+    const words = text.split(/\s+/).filter(Boolean);
+    const wordPenalty = words.length < 4 ? 0.25 : 1;
+    const baseScore = typeof c?.score === "number" ? c.score : (c?.confidence || 0) * Math.sqrt(Math.max(words.length, 1));
+    return { c, finalScore: baseScore * wordPenalty };
+  });
+  scored.sort((a, b) => b.finalScore - a.finalScore);
+  return scored[0].c;
+}
+
+
+
+========== src\lib\frontExtractor.js ==========
+import { findHeaderLine, headingNote, lineEvidence, missingWithHint, ocrLines, sourceField, stripMatchedPrefix } from "./extractorUtils.js";
+import { normalizeNumericText, validateBrand, validateCategory, validateNetQuantity, validateProductText, validateTextValue } from "./validators.js";
+
+const CATEGORY_RULES = [
+  { category: "Snacks", words: ["chips", "namkeen", "crisps", "snack", "snacks", "popcorn", "wafers"] },
+  { category: "Beverages", words: ["juice", "drink", "beverage", "beverages", "soda", "water", "tea", "coffee"] },
+  { category: "Bakery", words: ["bakery", "bread", "biscuit", "biscuits", "cookie", "cookies", "cake", "rusk", "toast"] },
+  { category: "Dairy", words: ["dairy", "milk", "cheese", "butter", "curd", "yogurt", "yoghurt", "paneer"] },
+  { category: "Instant Foods", words: ["noodles", "pasta", "soup", "instant"] },
+  { category: "Confectionery", words: ["confectionery", "chocolate", "candy", "toffee", "lollipop"] },
+  { category: "Staples", words: ["staples", "rice", "wheat", "flour", "atta", "dal", "lentils", "oats"] },
+  { category: "Condiments", words: ["condiments", "sauce", "ketchup", "vinegar", "pickle", "mayonnaise"] },
+];
+
+const GENERIC = /\b(?:nutrition|ingredients?|energy|protein|carbohydrates?|sugars?|fat|sodium|net\s*(?:weight|quantity|wt)|manufactured|marketed|fssai|best\s*before|mrp|barcode|organic|natural|healthy|delicious|tasty|new|premium|free|no\s+added|flavou?r|taste)\b/i;
+const CLAIM = /\b(?:organic|natural|healthy|gluten[\s-]?free|sugar[\s-]?free|no\s+added\s+sugar|high\s+protein|source\s+of\s+protein|fortified|vegan|baked|preservative[\s-]?free|zero\s+trans\s+fat)\b/i;
+const PRODUCT_WORD = /\b(?:chips|namkeen|crisps|snack|popcorn|wafers|juice|drink|beverage|soda|water|tea|coffee|bread|biscuits?|cookies?|cake|rusk|toast|milk|cheese|butter|curd|yogurt|yoghurt|paneer|noodles|pasta|soup|chocolate|candy|toffee|rice|wheat|flour|atta|dal|lentils|oats|sauce|ketchup|vinegar|pickle|mayonnaise)\b/i;
+const VARIANT_WORD = /\b(?:classic|original|salted|spicy|masala|peri[\s-]?peri|tomato|cheese|barbecue|bbq|sour\s+cream|onion|chilli|chili|lemon|orange|mango|vanilla|strawberry|mint|pepper|tangy)\b/i;
+const SERVING_LINE = /\bper\s+(?:serve|serving|100\s*(?:g|ml))\b|%\s*rda/i;
+const RECOGNIZED_SPLIT_WORDS = new Set([
+  ...CATEGORY_RULES.flatMap((rule) => rule.words),
+  "biscuits", "cookies", "crisps", "noodles", "popcorn", "mayonnaise", "yoghurt",
+]);
+
+function lineHeight(line) {
+  const { y0, y1 } = line.bbox || {};
+  return Number.isFinite(y0) && Number.isFinite(y1) ? Math.max(0, y1 - y0) : 0;
+}
+
+function categoryHits(lines) {
+  return CATEGORY_RULES.map((rule) => {
+    const matches = [];
+    for (const line of lines) {
+      if (SERVING_LINE.test(line.text)) continue;
+      const normalizedText = joinSplitFoodWords(line.text);
+      for (const word of rule.words) {
+        if (new RegExp(`\\b${word}\\b`, "i").test(normalizedText)) {
+          matches.push({ line, word });
+          break;
+        }
+      }
+    }
+    return { ...rule, score: matches.length, matches };
+  }).filter((rule) => rule.score > 0).sort((left, right) => right.score - left.score);
+}
+
+function available(lines, used) {
+  return lines.filter((line) => !used.has(line.index));
+}
+
+function claimLine(used, line) {
+  if (line) used.add(line.index);
+  return line;
+}
+
+function lineConfidence(line, ocr) {
+  if (Number.isFinite(line.confidence)) return line.confidence;
+  const confidences = (ocr?.words || [])
+    .filter((word) => word.lineIndex === line.index && Number.isFinite(word.confidence))
+    .map((word) => word.confidence);
+  return confidences.length ? confidences.reduce((sum, value) => sum + value, 0) / confidences.length : null;
+}
+
+function isShortWordFragment(line, lines) {
+  const candidate = line.text.trim().toLowerCase();
+  if (!/^[a-z]{2,4}$/.test(candidate)) return false;
+  return lines.some((other) => (
+    other.index !== line.index
+    && (joinSplitFoodWords(other.text).toLowerCase().match(/[a-z]+/g) || []).some((word) => (
+      word.length >= candidate.length + 2 && word.endsWith(candidate)
+    ))
+  ));
+}
+
+function joinSplitFoodWords(text) {
+  return String(text).replace(/\b([a-z]{1,3})\s+([a-z]{2,})\b/gi, (match, first, second) => {
+    const joined = `${first}${second}`;
+    return RECOGNIZED_SPLIT_WORDS.has(joined.toLowerCase()) ? joined : match;
+  });
+}
+
+function isProductTitleLine(line) {
+  return !SERVING_LINE.test(line.text)
+    && !/\b(?:\d+(?:[.,]\d+)?\s*(?:kcal|kj|g|mg|ml|%))\b/i.test(line.text);
+}
+
+function extractNetQuantity(lines, ocr, used) {
+  const header = findHeaderLine(available(lines, used), "netQuantity");
+  if (!header) return missingWithHint("front");
+  claimLine(used, header.line);
+  const raw = stripMatchedPrefix(header.line.text, header.match);
+  const match = raw.match(/([\dOoIl|]+(?:[.,][\dOoIl|]+)?\s*(?:kg|g|mg|ml|l|litres?|liters?|pcs?|pieces?|units?))/i);
+  const evidence = lineEvidence(header.line);
+  if (!match) return missingWithHint("front", true, evidence);
+  const rawAmount = match[1].match(/^[\dOoIl|]+(?:[.,][\dOoIl|]+)?/)[0];
+  const normalized = normalizeNumericText(rawAmount);
+  const value = match[1].replace(rawAmount, normalized.value.replace(",", "."));
+  return sourceField(value, "front", ocr, evidence, {
+    textual: false,
+    uncertain: header.match.approximate || normalized.corrected,
+    note: [headingNote(header.match), normalized.corrected ? "Digits corrected from numeric text" : ""].filter(Boolean).join("; "),
+    validator: (quantity) => validateNetQuantity(quantity),
+  });
+}
+
+export function extractFront(ocr) {
+  const lines = ocrLines(ocr);
+  const used = new Set();
+  const prominent = [...lines].filter((line) => line.text.trim()).sort((left, right) => (
+    lineHeight(right) - lineHeight(left) || left.index - right.index
+  ));
+  const plausible = prominent.filter((line) => (
+    line.text.trim().length <= 48
+    && isProductTitleLine(line)
+    && !GENERIC.test(line.text)
+    && !CLAIM.test(line.text)
+    && !/^\d/.test(line.text.trim())
+  ));
+
+  const brandCandidate = plausible.find((line) => (
+    !isShortWordFragment(line, lines)
+    &&
+    validateBrand(line.text.trim(), lineConfidence(line, ocr)).passed
+  ));
+  const brand = brandCandidate
+    ? sourceField(brandCandidate.text.trim(), "front", ocr, lineEvidence(brandCandidate), {
+      validator: (value, confidence) => validateBrand(value, confidence),
+      note: "Selected from a prominent front line.",
+    })
+    : missingWithHint("front", false, plausible[0] ? lineEvidence(plausible[0]) : []);
+  if (brandCandidate) claimLine(used, brandCandidate);
+
+  const productCandidates = plausible.filter((line) => (
+    !used.has(line.index)
+    && joinSplitFoodWords(line.text).trim().split(/\s+/).length >= 2
+    && validateProductText(joinSplitFoodWords(line.text).trim()).passed
+  ));
+  const productCandidate = productCandidates.find((line) => PRODUCT_WORD.test(line.text))
+    || productCandidates[0];
+  const productValue = productCandidate ? joinSplitFoodWords(productCandidate.text).trim() : "";
+  const splitProductWord = Boolean(productCandidate && productValue !== productCandidate.text.trim());
+  const productName = productCandidate
+    ? sourceField(productValue, "front", ocr, lineEvidence(productCandidate), {
+      uncertain: splitProductWord,
+      note: splitProductWord ? "A split word was joined using a recognized food term." : "",
+      validator: (value) => validateProductText(value),
+    })
+    : missingWithHint("front", false, plausible[1] ? lineEvidence(plausible[1]) : []);
+  if (productCandidate) claimLine(used, productCandidate);
+
+  const scored = categoryHits(lines);
+  const category = scored[0];
+  const ambiguousCategory = category && scored[1]?.score === category.score;
+  const categoryField = category && !ambiguousCategory
+    ? sourceField(category.category, "front", ocr, lineEvidence(category.matches[0].line), {
+      validator: (value) => validateCategory(value, category.score),
+    })
+    : missingWithHint("front", false, category?.matches[0]?.line ? lineEvidence(category.matches[0].line) : []);
+  if (category && !ambiguousCategory) claimLine(used, category.matches[0].line);
+
+  const variantHeader = findHeaderLine(available(lines, used), "variant");
+  const inferredVariant = variantHeader ? null : (
+    available(lines, used)
+      .filter((line) => VARIANT_WORD.test(line.text) && line.text.trim().length <= 36 && !SERVING_LINE.test(line.text))
+      .sort((left, right) => lineHeight(left) - lineHeight(right) || left.index - right.index)[0]
+    || (productCandidate && VARIANT_WORD.test(productCandidate.text)
+      ? { ...productCandidate, text: productCandidate.text.match(new RegExp(VARIANT_WORD.source, "ig"))?.join(" ") || productCandidate.text }
+      : null)
+  );
+  let variant = missingWithHint("front", Boolean(variantHeader || inferredVariant), lineEvidence(variantHeader?.line || inferredVariant));
+  if (variantHeader) {
+    const value = stripMatchedPrefix(variantHeader.line.text, variantHeader.match);
+    if (value) {
+      variant = sourceField(value, "front", ocr, lineEvidence(variantHeader.line), {
+        uncertain: variantHeader.match.approximate,
+        note: headingNote(variantHeader.match),
+        validator: (text) => validateProductText(text),
+      });
+    }
+    claimLine(used, variantHeader.line);
+  } else if (inferredVariant && validateProductText(inferredVariant.text.trim()).passed) {
+    variant = sourceField(inferredVariant.text.trim(), "front", ocr, lineEvidence(inferredVariant), {
+      uncertain: true,
+      note: "Variant wording was identified from a front-line flavour descriptor.",
+      validator: (text) => validateProductText(text),
+    });
+    claimLine(used, inferredVariant);
+  }
+
+  const typeHeader = findHeaderLine(available(lines, used), "productType");
+  const typeValue = typeHeader ? stripMatchedPrefix(typeHeader.line.text, typeHeader.match) : "";
+  const typeLine = typeHeader?.line || (productCandidate && PRODUCT_WORD.test(productCandidate.text) ? productCandidate : null) || available(lines, used).find((line) => /\b(?:potato\s+chips?|banana\s+chips?|tortilla\s+chips?|corn\s+chips?|namkeen|crisps|wafers|popcorn|biscuits?|cookies?|noodles|pasta|juice|beverage|baked|fried|roasted|dried|instant|ready[\s-]?to[\s-]?eat|powdered|carbonated|fermented)\b/i.test(line.text));
+  const productType = typeLine && (typeHeader ? typeValue : typeLine.text.trim())
+    ? sourceField(typeHeader ? typeValue : typeLine.text.trim(), "front", ocr, lineEvidence(typeLine), {
+      uncertain: true,
+      note: typeHeader ? headingNote(typeHeader.match) : "Product form wording is present on the front.",
+      validator: (value) => validateProductText(value),
+    })
+    : missingWithHint("front");
+  if (typeLine) claimLine(used, typeLine);
+
+  const claimLines = available(lines, used).filter((line) => CLAIM.test(line.text));
+  const frontClaims = claimLines.length
+    ? sourceField(claimLines.map((line) => line.text.trim()), "front", ocr, lineEvidence(claimLines), {
+      validator: (value) => validateTextValue(value.join(", ")),
+    })
+    : missingWithHint("front");
+  claimLines.forEach((line) => claimLine(used, line));
+
+  const netQuantity = extractNetQuantity(lines, ocr, used);
+
+  return { brand, productName, category: categoryField, variant, productType, frontClaims, netQuantity };
+}
+
+
+
+========== src\lib\backExtractor.js ==========
+import { findHeaderLine, headingNote, lineEvidence, matchHeader, missingWithHint, ocrLines, sourceField, stripMatchedPrefix } from "./extractorUtils.js";
+import {
+  normalizeNumericText, parseDate, parseFssai, validateAddress,
+  validateAllergens, validateBatch, validateBarcode, validateCompany,
+  validateDate, validateFssai, validateIngredients, validateMrp,
+  validateNetQuantity, validateNutrition, validateStorage,
+} from "./validators.js";
+
+const SECTION_FOR_HEADER = {
+  ingredients: "ingredients",
+  nutrition: "nutrition",
+  allergens: "allergens",
+  manufacturer: "contact",
+  marketer: "contact",
+  packedBy: "contact",
+  address: "contact",
+  fssai: "compliance",
+  barcode: "compliance",
+  mrp: "compliance",
+  batch: "compliance",
+  manufacturingDate: "compliance",
+  bestBefore: "compliance",
+  storage: "compliance",
+  netQuantity: "compliance",
+};
+
+const NUTRIENTS = [
+  ["energy", /^(?:energy|calories)\b/i, "Energy"],
+  ["protein", /^protein\b/i, "Protein"],
+  ["carbohydrates", /^(?:total\s+)?carbohydrates?\b/i, "Carbohydrates"],
+  ["totalSugars", /^total\s+sugars?\b/i, "Total sugars"],
+  ["addedSugars", /^added\s+sugars?\b/i, "Added sugars"],
+  ["totalFat", /^(?:total\s+)?fats?\b/i, "Total fat"],
+  ["saturatedFat", /^(?:saturated|sat\.?)\s+fat\b/i, "Saturated fat"],
+  ["transFat", /^trans\s+fat(?:ty\s+acids?)?\b/i, "Trans fat"],
+  ["sodium", /^sodium\b/i, "Sodium"],
+];
+const NUTRIENT_START = /^(?:energy|calories|protein|(?:total\s+)?carbohydrates?|total\s+sugars?|added\s+sugars?|(?:total\s+)?fats?|(?:saturated|sat\.?)\s+fat|trans\s+fat(?:ty\s+acids?)?|sodium)\b/i;
+const NUTRIENT_UNIT = "kcal|kilocalories?|kj|kilojoules?|mg|milligrams?|mcg|Âµg|micrograms?|gm|grams?|g|%";
+
+function sectionFor(key) {
+  return SECTION_FOR_HEADER[key] || "other";
+}
+
+function splitIntoSections(lines) {
+  const sections = {
+    ingredients: [],
+    nutrition: [],
+    allergens: [],
+    contact: [],
+    compliance: [],
+    other: [],
+  };
+  let activeSection = "other";
+  const assigned = lines.map((line) => {
+    const heading = matchHeader(line.text);
+    if (heading) activeSection = sectionFor(heading.key);
+    const record = { ...line, section: activeSection, heading };
+    sections[activeSection].push(record);
+    return record;
+  });
+  return { assigned, sections };
+}
+
+function findOwnedHeader(lines, key, used) {
+  for (const line of lines) {
+    if (used.has(line.index)) continue;
+    const match = line.heading || matchHeader(line.text);
+    if (match?.key === key) return { line, match };
+  }
+  return null;
+}
+
+function readAfterHeader(lines, key, used, continuationLimit = 0) {
+  const found = findOwnedHeader(lines, key, used);
+  if (!found) return null;
+  const headerIndex = lines.findIndex((line) => line.index === found.line.index);
+  const evidenceLines = [found.line];
+  const firstValue = stripMatchedPrefix(found.line.text, found.match);
+  const values = firstValue ? [firstValue] : [];
+  used.add(found.line.index);
+
+  for (let offset = 1; offset <= continuationLimit && headerIndex + offset < lines.length; offset += 1) {
+    const line = lines[headerIndex + offset];
+    if (!line.text.trim() || line.section !== found.line.section) break;
+    const nextHeading = line.heading || matchHeader(line.text);
+    if (nextHeading) break;
+    if (used.has(line.index)) break;
+    values.push(line.text.trim());
+    evidenceLines.push(line);
+    used.add(line.index);
+  }
+
+  return {
+    header: found,
+    value: values.join(" ").trim(),
+    evidence: lineEvidence(evidenceLines),
+    evidenceLines,
+  };
+}
+
+function trimInlineNextHeading(value) {
+  const text = String(value || "");
+  const markers = [
+    /\b(?:allergen\s+information|contains)\b/i,
+    /\b(?:nutrition(?:al)?\s+(?:information|facts))\b/i,
+    /\b(?:manufactured\s+by|marketed\s+by|packed\s+by)\b/i,
+    /\b(?:fssai|licen[cs]e|best\s+before|use\s+by|storage|net\s+(?:quantity|qty|weight|wt|content)|mrp|batch|lot|address)\b/i,
+  ];
+  let cutAt = text.length;
+  for (const marker of markers) {
+    const match = marker.exec(text);
+    if (match && match.index > 0) cutAt = Math.min(cutAt, match.index);
+  }
+  return text.slice(0, cutAt).trim();
+}
+
+function numericCells(text) {
+  const cleaned = String(text || "")
+    .replace(/\bper\s*(?:100\s*(?:g|ml)|serv(?:e|ing))\b/gi, (match) => " ".repeat(match.length))
+    .replace(/%\s*rda/gi, (match) => " ".repeat(match.length));
+  const matches = [...cleaned.matchAll(/[\dOoI|][\dOoIl|]*(?:[.,][\dOoIl|]+)?/g)].map((match) => ({
+    raw: match[0],
+    index: match.index,
+  }));
+  return matches.map((match) => {
+    const normalized = normalizeNumericText(match.raw);
+    return {
+      amount: normalized.value.replace(",", "."),
+      raw: match.raw,
+      index: match.index,
+      corrected: normalized.corrected,
+    };
+  });
+}
+
+function columnBases(lines, rowIndex) {
+  let nearestBases = [];
+  for (let index = rowIndex - 1; index >= 0; index -= 1) {
+    const bases = [];
+    for (const match of lines[index].text.matchAll(/per\s*(100\s*(?:g|ml)|serv(?:e|ing))|%\s*rda/gi)) {
+      const basis = match[1]
+        ? `per ${match[1].replace(/\s+/g, " ").toLowerCase()}`
+        : "% RDA";
+      if (!bases.includes(basis)) bases.push(basis);
+    }
+    if (bases.length >= 2) return bases;
+    if (!nearestBases.length && bases.length) nearestBases = bases;
+  }
+  return nearestBases;
+}
+
+function rowUnit(text, cell, prefixUnit) {
+  const following = String(text).slice(cell.index + cell.raw.length);
+  const match = following.match(new RegExp(`^\\s*\\(?\\s*(${NUTRIENT_UNIT})\\s*\\)?\\b`, "i"));
+  return normalizeNutritionUnit(match?.[1]) || prefixUnit || "";
+}
+
+function normalizeNutritionUnit(unit) {
+  const normalized = String(unit || "").toLowerCase();
+  if (/^(?:kilocalories?)$/.test(normalized)) return "kcal";
+  if (/^(?:kilojoules?)$/.test(normalized)) return "kj";
+  if (/^(?:gm|grams?)$/.test(normalized)) return "g";
+  if (/^(?:milligrams?)$/.test(normalized)) return "mg";
+  if (/^(?:micrograms?|mcg|Âµg)$/.test(normalized)) return "mcg";
+  return normalized;
+}
+
+function unitBeforeFirstCell(prefix, valueText, cell) {
+  const explicitPrefixUnit = String(prefix).match(new RegExp(`\\b(${NUTRIENT_UNIT})\\b`, "i"))?.[1];
+  if (explicitPrefixUnit) return normalizeNutritionUnit(explicitPrefixUnit);
+  const beforeValue = String(valueText).slice(0, cell.index)
+    .replace(/\bper\s*(?:100\s*(?:g|ml)|serv(?:e|ing))\b/gi, " ")
+    .replace(/%\s*rda/gi, " ");
+  const parenthesizedUnit = beforeValue.match(new RegExp(`\\(\\s*(${NUTRIENT_UNIT})\\s*\\)\\s*$`, "i"))?.[1];
+  if (parenthesizedUnit) return normalizeNutritionUnit(parenthesizedUnit);
+  return beforeValue.match(new RegExp(`(?:^|\\s)(${NUTRIENT_UNIT})\\s*$`, "i"))?.[1]
+    ? normalizeNutritionUnit(beforeValue.match(new RegExp(`(?:^|\\s)(${NUTRIENT_UNIT})\\s*$`, "i"))[1])
+    : "";
+}
+
+function extractNutrition(lines, ocr) {
+  const used = new Set();
+  const nutritionHeader = findHeaderLine(lines, "nutrition");
+  const output = {};
+
+  for (const [key, rowPattern, label] of NUTRIENTS) {
+    let rowIndex = -1;
+    for (let index = 0; index < lines.length; index += 1) {
+      if (!used.has(lines[index].index) && rowPattern.test(lines[index].text)) {
+        rowIndex = index;
+        break;
+      }
+    }
+    if (rowIndex < 0) {
+      output[key] = missingWithHint("back", Boolean(nutritionHeader), nutritionHeader ? lineEvidence(nutritionHeader.line) : []);
+      continue;
+    }
+
+    const row = lines[rowIndex];
+    used.add(row.index);
+    const colon = row.text.search(/[:ï¼š]/);
+    const prefix = colon >= 0 ? row.text.slice(0, colon) : row.text.match(rowPattern)?.[0] || "";
+    let valueText = colon >= 0 ? row.text.slice(colon + 1) : row.text.slice(prefix.length);
+    const evidenceLines = [row];
+    let cells = numericCells(valueText);
+    for (let offset = 1; !cells.length && offset <= 2 && rowIndex + offset < lines.length; offset += 1) {
+      const next = lines[rowIndex + offset];
+      if (!next.text.trim() || next.section !== "nutrition" || matchHeader(next.text) || NUTRIENT_START.test(next.text)) break;
+      valueText = `${valueText} ${next.text}`.trim();
+      cells = numericCells(valueText);
+      evidenceLines.push(next);
+      used.add(next.index);
+    }
+    if (!cells.length) {
+      output[key] = missingWithHint("back", true, lineEvidence(evidenceLines));
+      continue;
+    }
+
+    const bases = columnBases(lines, rowIndex);
+    const canMapAllColumns = bases.length > 0 && bases.length === cells.length;
+    const uncertainColumns = bases.length > 0 && !canMapAllColumns;
+    const prefixUnit = unitBeforeFirstCell(prefix, valueText, cells[0]);
+    const sharedRowUnit = rowUnit(valueText, cells[0], prefixUnit);
+    const values = cells.map((cell, index) => {
+      const basis = canMapAllColumns ? bases[index] : bases.length === 1 ? bases[0] : null;
+      const rawUnit = basis === "% RDA" ? "%" : rowUnit(valueText, cell, sharedRowUnit); const unit = basis === "% RDA" ? "%" : inferNutritionUnit(key, rawUnit);
+      return { amount: cell.amount, unit, servingBasis: basis };
+    });
+    const guardResults = values.map((value) => value.servingBasis === "% RDA"
+      ? { name: "nutrition RDA column", passed: true, note: "" }
+      : validateNutrition({ nutrient: key, ...value }));
+    const failedGuard = guardResults.find((result) => !result.passed && !result.uncertain);
+    const primary = values[0];
+    const combinedGuard = failedGuard
+      ? failedGuard
+      : guardResults.find((result) => result.uncertain)
+        || (uncertainColumns
+          ? { name: "nutrition columns", passed: true, uncertain: true, note: "Column values could not be mapped reliably." }
+          : null);
+    const record = {
+      amount: primary.amount,
+      unit: primary.unit,
+      servingBasis: primary.servingBasis,
+      additionalValues: values.slice(1),
+    };
+    output[key] = sourceField(record, "back", ocr, lineEvidence(evidenceLines), {
+      textual: false,
+      uncertain: Boolean(combinedGuard?.uncertain),
+      note: [
+        !nutritionHeader ? "Nutrition section heading not found" : "",
+        nutritionHeader?.match.approximate ? "Heading matched approximately" : "",
+        cells.some((cell) => cell.corrected) ? "Digits corrected within the numeric row" : "",
+        combinedGuard?.note || "",
+      ].filter(Boolean).join("; "),
+      validator: () => combinedGuard || { name: "nutrition row", passed: true, note: "" },
+    });
+    output[key].label = label;
+  }
+  return output;
+}
+
+function extractIngredients(lines, ocr) {
+  const header = findHeaderLine(lines, "ingredients");
+  if (!header) return missingWithHint("back");
+  const used = new Set([header.line.index]);
+  const headerValue = trimInlineNextHeading(stripMatchedPrefix(header.line.text, header.match));
+  const values = headerValue ? [headerValue] : [];
+  const evidenceLines = [header.line];
+  for (const line of lines) {
+    if (line.index <= header.line.index || used.has(line.index)) continue;
+    if (!line.text.trim() || line.section !== "ingredients" || line.heading) break;
+    values.push(trimInlineNextHeading(line.text));
+    evidenceLines.push(line);
+    used.add(line.index);
+  }
+  const value = values.filter(Boolean).join(" ").trim();
+  if (!value) return missingWithHint("back", true, lineEvidence(header.line));
+  return sourceField(value, "back", ocr, lineEvidence(evidenceLines), {
+    uncertain: header.match.approximate,
+    note: headingNote(header.match),
+    validator: (ingredients) => validateIngredients(ingredients),
+  });
+}
+
+function extractAllergens(lines, ocr) {
+  const used = new Set();
+  const header = findHeaderLine(lines, "allergens");
+  if (!header) {
+    return { detected: missingWithHint("back"), uncertain: missingWithHint("back") };
+  }
+
+  const detectedValues = [];
+  const uncertainValues = [];
+  const detectedEvidence = [header.line];
+  const uncertainEvidence = [];
+  used.add(header.line.index);
+  const first = stripMatchedPrefix(header.line.text, header.match);
+  const addValue = (value, line) => {
+    if (!value) return;
+    if (/\b(?:may\s+contain|traces?\s+of|shared\s+equipment|same\s+facility)\b/i.test(value)) {
+      uncertainValues.push(value);
+      uncertainEvidence.push(line);
+    } else {
+      detectedValues.push(value);
+      detectedEvidence.push(line);
+    }
+  };
+  addValue(first, header.line);
+  for (const line of lines) {
+    if (line.index <= header.line.index || used.has(line.index)) continue;
+    if (!line.text.trim() || line.section !== "allergens" || line.heading?.key === "nutrition") break;
+    if (line.heading?.key === "allergens") {
+      const value = stripMatchedPrefix(line.text, line.heading);
+      addValue(value, line);
+      if (value) used.add(line.index);
+      continue;
+    }
+    addValue(line.text.trim(), line);
+    used.add(line.index);
+  }
+
+  const detectedText = detectedValues.join(", ");
+  const detected = detectedText
+    ? sourceField([detectedText], "back", ocr, lineEvidence(detectedEvidence), {
+      uncertain: header.match.approximate,
+      note: headingNote(header.match),
+      validator: (allergens, confidence, evidenceText) => validateAllergens(allergens, confidence, evidenceText),
+    })
+    : missingWithHint("back", true, lineEvidence(header.line));
+  const uncertainText = uncertainValues.join(", ");
+  const uncertain = uncertainText
+    ? sourceField([uncertainText], "back", ocr, lineEvidence([...detectedEvidence.slice(0, 1), ...uncertainEvidence]), {
+      uncertain: true,
+      note: "Precautionary allergen wording is not a confirmed contains statement.",
+      validator: (allergens, confidence, evidenceText) => validateAllergens(allergens, confidence, evidenceText),
+    })
+    : missingWithHint("back", Boolean(header), header ? lineEvidence(header.line) : []);
+  return { detected, uncertain };
+}
+
+function numericCandidate(value) {
+  return String(value || "").match(/[\dOoI|][\dOoIl| ]{0,20}/)?.[0]?.trim() || null;
+}
+
+function extractFssai(lines, ocr, used) {
+  const entry = readAfterHeader(lines, "fssai", used, 1);
+  if (!entry) return missingWithHint("back");
+  const candidate = numericCandidate(entry.value);
+  if (!candidate) return missingWithHint("back", true, entry.evidence);
+  const parsed = parseFssai(candidate);
+  return sourceField(parsed.value, "back", ocr, entry.evidence, {
+    textual: false,
+    note: [
+      headingNote(entry.header.match),
+      parsed.corrected ? "Digits corrected within licence number" : "",
+      parsed.valid ? "" : "Licence number is not exactly 14 digits",
+    ].filter(Boolean).join("; "),
+    validator: (value) => validateFssai(value),
+  });
+}
+
+function extractBarcode(lines, ocr, used) {
+  const entry = readAfterHeader(lines, "barcode", used, 1);
+  if (!entry) return missingWithHint("back");
+  const candidate = numericCandidate(entry.value);
+  if (!candidate) return missingWithHint("back", true, entry.evidence);
+  const parsed = normalizeNumericText(candidate);
+  const digits = parsed.value.replace(/\D/g, "");
+  return sourceField(digits, "back", ocr, entry.evidence, {
+    textual: false,
+    note: [
+      headingNote(entry.header.match),
+      parsed.corrected ? "Digits corrected within barcode" : "",
+    ].filter(Boolean).join("; "),
+    validator: (value) => validateBarcode(value),
+  });
+}
+
+function extractMrp(lines, ocr, used) {
+  const entry = readAfterHeader(lines, "mrp", used, 1);
+  if (!entry) return missingWithHint("back");
+  const pricePattern = entry.value.match(/(?:â‚¹|rs\.?|inr)?\s*([\dOoI|][\dOoIl|]*(?:[.,][\dOoIl|]+)?)/i);
+  if (!pricePattern) return missingWithHint("back", true, entry.evidence);
+  const normalized = normalizeNumericText(pricePattern[1]);
+  const value = `â‚¹${normalized.value.replace(",", ".")}`;
+  return sourceField(value, "back", ocr, entry.evidence, {
+    textual: false,
+    uncertain: entry.header.match.approximate || normalized.corrected,
+    note: [
+      headingNote(entry.header.match),
+      normalized.corrected ? "Digits corrected within price" : "",
+    ].filter(Boolean).join("; "),
+    validator: (price) => validateMrp(price),
+  });
+}
+
+function extractBatch(lines, ocr, used) {
+  const entry = readAfterHeader(lines, "batch", used, 1);
+  if (!entry) return missingWithHint("back");
+  const token = entry.value.match(/^[A-Z0-9][A-Z0-9/-]{1,19}\b/i)?.[0];
+  if (!token) return missingWithHint("back", true, entry.evidence);
+  return sourceField(token, "back", ocr, entry.evidence, {
+    textual: false,
+    uncertain: entry.header.match.approximate,
+    note: headingNote(entry.header.match),
+    validator: (value) => validateBatch(value),
+  });
+}
+
+function extractLabeledDate(lines, key, ocr, used) {
+  const entry = readAfterHeader(lines, key, used, 1);
+  if (!entry) return missingWithHint("back");
+  const raw = parseDate(entry.value);
+  if (!raw) return missingWithHint("back", true, entry.evidence);
+  return sourceField(raw, "back", ocr, entry.evidence, {
+    textual: false,
+    uncertain: entry.header.match.approximate,
+    note: headingNote(entry.header.match),
+    validator: (value) => validateDate(value),
+  });
+}
+
+function extractNetQuantity(lines, ocr, used) {
+  const entry = readAfterHeader(lines, "netQuantity", used, 1);
+  if (!entry) return missingWithHint("back");
+  const match = entry.value.match(/([\dOoI|][\dOoIl|]*(?:[.,][\dOoIl|]+)?\s*(?:kg|g|mg|ml|l|litres?|liters?|pcs?|pieces?|units?))/i);
+  if (!match) return missingWithHint("back", true, entry.evidence);
+  const number = match[1].match(/^[\dOoI|][\dOoIl|]*(?:[.,][\dOoIl|]+)?/)[0];
+  const normalized = normalizeNumericText(number);
+  const value = match[1].replace(number, normalized.value.replace(",", "."));
+  return sourceField(value, "back", ocr, entry.evidence, {
+    textual: false,
+    uncertain: entry.header.match.approximate || normalized.corrected,
+    note: [
+      headingNote(entry.header.match),
+      normalized.corrected ? "Digits corrected within quantity" : "",
+    ].filter(Boolean).join("; "),
+    validator: (quantity) => validateNetQuantity(quantity),
+  });
+}
+
+function extractLabeledText(lines, key, ocr, used, validator, continuation = 0) {
+  const entry = readAfterHeader(lines, key, used, continuation);
+  if (!entry) return missingWithHint("back");
+  const value = trimInlineNextHeading(entry.value);
+  if (!value) return missingWithHint("back", true, entry.evidence);
+  return sourceField(value, "back", ocr, entry.evidence, {
+    uncertain: entry.header.match.approximate,
+    note: headingNote(entry.header.match),
+    validator: (fieldValue, confidence, evidenceText) => validator(value, confidence, evidenceText),
+  });
+}
+
+export function extractBack(ocr) {
+  const lines = ocrLines(ocr);
+  const { sections } = splitIntoSections(lines);
+  const contactUsed = new Set();
+  const complianceUsed = new Set();
+  const ingredients = extractIngredients(sections.ingredients, ocr);
+  const allergens = extractAllergens(sections.allergens, ocr);
+
+  return {
+    ingredients,
+    allergensDetected: allergens.detected,
+    allergensUncertain: allergens.uncertain,
+    nutrition: extractNutrition(sections.nutrition, ocr),
+    manufacturer: extractLabeledText(sections.contact, "manufacturer", ocr, contactUsed, (value, confidence) => validateCompany(value, confidence), 2),
+    marketer: extractLabeledText(sections.contact, "marketer", ocr, contactUsed, (value, confidence) => validateCompany(value, confidence), 2),
+    packedBy: extractLabeledText(sections.contact, "packedBy", ocr, contactUsed, (value, confidence) => validateCompany(value, confidence), 2),
+    address: extractLabeledText(sections.contact, "address", ocr, contactUsed, (value) => validateAddress(value), 2),
+    fssai: extractFssai(sections.compliance, ocr, complianceUsed),
+    barcode: (() => { const f = extractBarcode(sections.compliance, ocr, complianceUsed); return f?.status === "missing" ? fallbackComplianceField(lines, ocr, "barcode", extractBarcode) : f; })(),
+    mrp: (() => { const f = extractMrp(sections.compliance, ocr, complianceUsed); return f?.status === "missing" ? fallbackComplianceField(lines, ocr, "mrp", extractMrp) : f; })(),
+    batch: (() => { const f = extractBatch(sections.compliance, ocr, complianceUsed); return f?.status === "missing" ? fallbackComplianceField(lines, ocr, "batch", extractBatch) : f; })(),
+    manufacturingDate: (() => { const f = extractLabeledDate(sections.compliance, "manufacturingDate", ocr, complianceUsed); return f?.status === "missing" ? fallbackComplianceField(lines, ocr, "manufacturingDate", (l, o, u) => extractLabeledDate(l, "manufacturingDate", o, u)) : f; })(),
+    expiryDate: (() => { const f = extractLabeledDate(sections.compliance, "bestBefore", ocr, complianceUsed); return f?.status === "missing" ? fallbackComplianceField(lines, ocr, "bestBefore", (l, o, u) => extractLabeledDate(l, "bestBefore", o, u)) : f; })(),
+    storage: extractLabeledText(sections.compliance, "storage", ocr, complianceUsed, (value) => validateStorage(value), 1),
+    netQuantity: extractNetQuantity(sections.compliance, ocr, complianceUsed),
+  };
+}
+
+// === POWERSHELL_FULL_LINES_COMPLIANCE_FALLBACK ===
+function fallbackComplianceField(allLines, ocr, key, extractorFn) {
+  const spareUsed = new Set();
+  return extractorFn(allLines, ocr, spareUsed);
+}
+// === POWERSHELL_NUTRITION_UNIT_HINT ===
+export function inferNutritionUnit(nutrientKey, rawUnit = "") {
+  const u = String(rawUnit || "").trim().toLowerCase();
+  if (u) return rawUnit;
+  if (nutrientKey === "energy") return "kcal";
+  if (nutrientKey === "sodium") return "mg";
+  return "g";
+}
+
+
+
+========== src\lib\extractorUtils.js ==========
+import { makeField, missingField } from "./field.js";
+import { validateTextValue } from "./validators.js";
+
+export const HEADER_ALIASES = {
+  ingredients: ["ingredients", "ingredients list"],
+  nutrition: ["nutrition information", "nutritional information", "nutrition facts", "nutritional facts", "nutrition"],
+  allergens: ["allergen information", "allergen info", "allergens", "contains", "may contain", "traces of"],
+  manufacturer: ["manufactured by", "manufacturer"],
+  marketer: ["marketed by", "marketer", "mktd by", "mktd. by", "marketed & distributed by"],
+  packedBy: ["packed by", "packer", "pkd by", "pkgd by", "repacked by"],
+  fssai: ["fssai licence number", "fssai license number", "fssai lic no", "fssai licence no", "fssai license no", "licence no", "license no", "lic no", "fssai"],
+  bestBefore: ["best before", "use by", "expiry date", "expiry", "expires"],
+  netQuantity: ["net quantity", "net qty", "net weight", "net wt", "net content"],
+  mrp: ["maximum retail price", "mrp"],
+  barcode: ["barcode", "ean code", "gtin"],
+  batch: ["batch number", "batch no", "batch no.", "batch", "lot number", "lot no", "lot no."],
+  manufacturingDate: ["date of manufacture", "manufacturing date", "mfg date", "mfd date", "mfg", "mfd"],
+  storage: ["storage instructions", "storage", "store"],
+  address: ["address"],
+  variant: ["flavour", "flavor", "variant", "style"],
+  productType: ["product type", "type of product"],
+};
+
+const HEADER_ORDER = Object.keys(HEADER_ALIASES);
+
+function normalizedPrefix(value) {
+  const characters = [];
+  const sourceEnds = [];
+  for (let index = 0; index < value.length; index += 1) {
+    if (/[a-z0-9]/i.test(value[index])) {
+      characters.push(value[index].toLowerCase());
+      sourceEnds.push(index + 1);
+    }
+  }
+  return { text: characters.join(""), sourceEnds };
+}
+
+function editDistance(left, right) {
+  const previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let row = 1; row <= left.length; row += 1) {
+    let diagonal = previous[0];
+    previous[0] = row;
+    for (let column = 1; column <= right.length; column += 1) {
+      const above = previous[column];
+      previous[column] = Math.min(
+        previous[column] + 1,
+        previous[column - 1] + 1,
+        diagonal + (left[row - 1] === right[column - 1] ? 0 : 1),
+      );
+      diagonal = above;
+    }
+  }
+  return previous[right.length];
+}
+
+export function matchPrefix(text, aliases) {
+  const source = String(text || "");
+  const normalized = normalizedPrefix(source);
+  let best = null;
+  for (const alias of aliases) {
+    const target = alias.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const startsWithPlot = /^plot\b/i.test(source.trim());
+    if (startsWithPlot && /^(?:batch|lot)(?:no|number)?$/i.test(target)) continue;
+    const distanceLimit = target.length <= 4 ? 0 : target.length < 7 ? 1 : 2;
+    const minLength = target.length <= 4 ? target.length : Math.max(4, target.length - 1);
+    const maxLength = Math.min(normalized.text.length, target.length + 1);
+    for (let length = minLength; length <= maxLength; length += 1) {
+      const prefix = normalized.text.slice(0, length);
+      const distance = editDistance(target, prefix);
+      if (distance > distanceLimit) continue;
+      if (distance > 0 && target[0] !== prefix[0]) continue;
+      const nextCharacter = source[normalized.sourceEnds[length - 1] || 0] || "";
+      if (/[a-z0-9]/i.test(nextCharacter)) continue;
+      const candidate = {
+        alias,
+        distance,
+        approximate: distance > 0,
+        normalizedLength: length,
+        rawEnd: normalized.sourceEnds[length - 1] || 0,
+      };
+      if (!best || distance < best.distance || (distance === best.distance && target.length > best.alias.replace(/[^a-z0-9]/gi, "").length)) {
+        best = candidate;
+      }
+    }
+  }
+  return best;
+}
+
+export function matchHeader(text) {
+  for (const key of HEADER_ORDER) {
+    if (key === "variant") continue;
+    const match = matchPrefix(text, HEADER_ALIASES[key]);
+    if (match) return { ...match, key };
+  }
+  return null;
+}
+
+export function stripMatchedPrefix(text, match) {
+  if (!match) return String(text || "").trim();
+  const source = String(text || "");
+  const delimiter = source.slice(0, Math.max(match.rawEnd + 6, 8)).search(/[:ï¼š]/);
+  const end = delimiter >= 0 ? delimiter + 1 : match.rawEnd;
+  return source.slice(end).replace(/^[\s:ï¼š;,. /\\|_-]+/, "").trim();
+}
+
+export function ocrLines(ocr) {
+  if (ocr?.lines?.length) {
+    return ocr.lines.map((line, index) => ({
+      ...line,
+      text: String(line.text ?? ""),
+      index: Number.isInteger(line.index) ? line.index : index,
+    }));
+  }
+  return String(ocr?.text || "")
+    .split(/\r?\n/)
+    .map((text, index) => ({ text, bbox: null, confidence: null, index }));
+}
+
+export function lineEvidence(...lines) {
+  return lines.flat().filter(Boolean).map((line) => ({
+    line: String(line.text ?? line.line ?? ""),
+    index: Number.isInteger(line.index) ? line.index : null,
+  })).filter((item) => item.line);
+}
+
+function resolveEvidence(evidence, ocr) {
+  const lines = ocrLines(ocr);
+  const candidates = Array.isArray(evidence)
+    ? evidence.map((item) => typeof item === "string" ? { line: item } : item)
+    : String(evidence ?? "").split(/\r?\n/).filter(Boolean).map((line) => ({ line }));
+  const found = [];
+  for (const candidate of candidates) {
+    if (!candidate?.line) continue;
+    const line = lines.find((item) => (
+      Number.isInteger(candidate.index) && item.index === candidate.index && item.text === candidate.line
+    )) || lines.find((item) => item.text === candidate.line)
+      || lines.find((item) => item.text.includes(candidate.line));
+    if (line && !found.some((item) => item.index === line.index)) {
+      found.push({ line: line.text, index: line.index });
+    }
+  }
+  return found;
+}
+
+function confidenceForEvidence(evidence, ocr) {
+  const words = ocr?.words || [];
+  const values = [];
+  for (const record of evidence) {
+    const lineWords = words.filter((word) => word.lineIndex === record.index);
+    const targets = record.line.toLowerCase().match(/[a-z0-9]+/g) || [];
+    if (lineWords.length && targets.length) {
+      const normalized = lineWords.map((word) => String(word.text || "").toLowerCase().replace(/[^a-z0-9]/g, ""));
+      let found = false;
+      for (let start = 0; start <= normalized.length - targets.length; start += 1) {
+        if (targets.every((target, offset) => normalized[start + offset] === target)) {
+          values.push(...lineWords.slice(start, start + targets.length).map((word) => word.confidence).filter(Number.isFinite));
+          found = true;
+          break;
+        }
+      }
+      if (!found) values.push(...lineWords.map((word) => word.confidence).filter(Number.isFinite));
+    } else {
+      const line = ocrLines(ocr).find((item) => item.index === record.index);
+      if (Number.isFinite(line?.confidence)) values.push(line.confidence);
+    }
+  }
+  return values.length ? values.reduce((sum, confidence) => sum + confidence, 0) / values.length : null;
+}
+
+export function sourceField(value, source, ocr, evidence, options = {}) {
+  const evidenceRecords = resolveEvidence(evidence, ocr);
+  if (value === null || value === undefined || value === "") {
+    return missingField(source, options.note || "Heading found but value could not be read", evidenceRecords);
+  }
+  if (!evidenceRecords.length) {
+    return missingField(source, "Heading found but value could not be read; source line evidence is unavailable");
+  }
+
+  const confidence = confidenceForEvidence(evidenceRecords, ocr);
+  const { validator, guardName, textual, ...fieldOptions } = options;
+  const guards = [];
+  const isText = textual ?? (typeof value === "string" || Array.isArray(value));
+  if (isText) {
+    const result = validateTextValue(Array.isArray(value) ? value.join(", ") : value, confidence);
+    guards.push(result);
+  }
+  if (validator) {
+    const evidenceText = evidenceRecords.map((item) => item.line).join("\n");
+    guards.push(validator(value, confidence, evidenceText));
+  }
+
+  const failed = guards.find((guard) => !guard.passed && !guard.uncertain);
+  const uncertain = Boolean(
+    fieldOptions.uncertain
+    || confidence === null
+    || guards.some((guard) => guard.uncertain || !guard.passed),
+  );
+  const notes = [
+    fieldOptions.note,
+    ...guards.map((guard) => guard.note),
+  ].filter(Boolean);
+  if (failed) {
+    return missingField(
+      source,
+      `Heading found but value could not be read; ${failed.note || "value did not pass validation"}`,
+      evidenceRecords,
+      guards.map((guard) => ({ name: guard.name || guardName || "field validation", passed: guard.passed, note: guard.note })),
+    );
+  }
+
+  return makeField({
+    value,
+    source,
+    confidence,
+    uncertain,
+    note: [...new Set(notes)].join("; "),
+    evidence: evidenceRecords,
+    guards: guards.map((guard) => ({ name: guard.name || guardName || "field validation", passed: guard.passed, note: guard.note })),
+  });
+}
+
+export function missingWithHint(source, headingFound = false, evidence = []) {
+  const records = resolveEvidence(evidence, { lines: evidence.map((item, index) => ({ text: item.line, index })) });
+  return missingField(
+    source,
+    headingFound ? "Heading found but value could not be read" : "Heading not found in the text",
+    records,
+  );
+}
+
+export function headingNote(match, extra = "") {
+  return [match?.approximate ? "Heading matched approximately" : "", extra].filter(Boolean).join("; ");
+}
+
+export function findHeaderLine(lines, key, startAt = 0) {
+  for (let index = startAt; index < lines.length; index += 1) {
+    const match = key === "variant"
+      ? matchPrefix(lines[index].text, HEADER_ALIASES.variant)
+      : matchHeader(lines[index].text);
+    if (match && (key === "variant" || match.key === key)) return { index, match: { ...match, key }, line: lines[index] };
+  }
+  return null;
+}
+
+// === POWERSHELL_COLUMN_ALIGN_GUARD ===
+export const CANONICAL_LABEL_FIELDS = [
+  "productName",
+  "brand",
+  "variant",
+  "category",
+  "netQuantity",
+  "mrp",
+  "batchNo",
+  "mfgDate",
+  "expDate",
+  "ingredients",
+  "allergens",
+  "nutrition",
+  "storage",
+  "manufacturer"
+];
+
+export function alignExtractedColumns(raw = {}) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const aliases = {
+    productName: ["productName", "product_name", "name", "title", "product"],
+    brand: ["brand", "company", "marketer", "brandName"],
+    variant: ["variant", "flavor", "flavour", "packType"],
+    category: ["category", "productType", "type"],
+    netQuantity: ["netQuantity", "net_quantity", "quantity", "weight", "netWeight"],
+    mrp: ["mrp", "price", "maxRetailPrice"],
+    batchNo: ["batchNo", "batch_no", "batch", "lotNo"],
+    mfgDate: ["mfgDate", "mfg_date", "manufacturingDate", "manufacturedOn"],
+    expDate: ["expDate", "exp_date", "expiryDate", "bestBefore", "useBy"],
+    ingredients: ["ingredients", "ingredientList"],
+    allergens: ["allergens", "allergen", "contains"],
+    nutrition: ["nutrition", "nutritionFacts", "nutritionalInfo"],
+    storage: ["storage", "storageInstructions", "storageCondition"],
+    manufacturer: ["manufacturer", "manufacturedBy", "packedBy", "address"]
+  };
+
+  const out = {};
+  for (const field of CANONICAL_LABEL_FIELDS) {
+    let val = "";
+    for (const k of aliases[field]) {
+      if (src[k] !== undefined && src[k] !== null && String(src[k]).trim() !== "") {
+        val = String(src[k]).replace(/\s+/g, " ").trim();
+        break;
+      }
+    }
+    out[field] = val;
+  }
+  return out;
+}
+
+// === POWERSHELL_FIELD_OBJECT_GUARD ===
+export function sanitizeExtractedSide(sideObj = {}, sideName = "front") {
+  if (!sideObj || typeof sideObj !== "object") return sideObj;
+  const next = { ...sideObj };
+
+  const getVal = (k) => {
+    const v = next[k]?.value;
+    return v === undefined || v === null ? "" : String(v).trim();
+  };
+
+  const pushGuard = (k, name, passed, note) => {
+    const f = next[k];
+    if (!f || typeof f !== "object") return;
+    const guards = Array.isArray(f.guards) ? [...f.guards] : [];
+    guards.push({ name, passed, note });
+    next[k] = {
+      ...f,
+      guards,
+      status: !passed && f.status === "detected" ? "uncertain" : f.status,
+      note: !passed ? (f.note ? `${f.note} | ${note}` : note) : f.note
+    };
+  };
+
+  // Front cross-field checks
+  if (sideName === "front") {
+    const brandVal = getVal("brand");
+    const prodVal = getVal("productName");
+    if (brandVal && prodVal && brandVal.toLowerCase() === prodVal.toLowerCase()) {
+      pushGuard("productName", "distinct-from-brand", false, "Matches brand text; verify product name");
+    }
+    const qtyVal = getVal("netQuantity");
+    if (qtyVal && /(best\s*before|exp|mfg|use\s*by|batch|mrp|â‚¹|rs\.?)/i.test(qtyVal)) {
+      pushGuard("netQuantity", "qty-not-meta", false, "Looks like date/batch/MRP, not net quantity");
+    }
+  }
+
+  // Back cross-field checks
+  if (sideName === "back") {
+    const mrpVal = getVal("mrp");
+    if (/^\d{12,14}$/.test(mrpVal.replace(/\s+/g, ""))) {
+      pushGuard("mrp", "mrp-not-barcode", false, "Looks like barcode, not MRP");
+    }
+    const batchVal = getVal("batch");
+    if (/(â‚¹|rs\.?|mrp\s*:?\s*\d)/i.test(batchVal)) {
+      pushGuard("batch", "batch-not-mrp", false, "Looks like MRP text, not batch");
+    }
+    const barcodeVal = getVal("barcode");
+    if (barcodeVal && !/^\d{8,14}$/.test(barcodeVal.replace(/\s+/g, ""))) {
+      pushGuard("barcode", "barcode-format", false, "Non-standard barcode digits");
+    }
+    const qtyVal = getVal("netQuantity");
+    if (/(best\s*before|exp|mfg|use\s*by)/i.test(qtyVal)) {
+      pushGuard("netQuantity", "qty-not-date", false, "Looks like date/expiry, not net quantity");
+    }
+  }
+
+  return next;
+}
+
+// === POWERSHELL_REAL_REROUTE_FIX ===
+function cleanOcrText(val) {
+  if (val === null || val === undefined) return "";
+  if (Array.isArray(val)) return val.map((x) => cleanOcrText(x)).filter(Boolean);
+  if (typeof val === "object") return val;
+  return String(val)
+    .replace(/[|]/g, "I")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\s*\n\s*/g, "\n")
+    .trim();
+}
+
+function isMissingField(f) {
+  return !f || f.status === "missing" || f.value === null || f.value === undefined || String(f.value).trim() === "";
+}
+
+export function repairExtractedSide(sideObj = {}, sideName = "front") {
+  if (!sideObj || typeof sideObj !== "object") return sideObj;
+  const next = { ...sideObj };
+
+  for (const [k, f] of Object.entries(next)) {
+    if (f && typeof f === "object" && "value" in f) {
+      next[k] = { ...f, value: cleanOcrText(f.value) };
+    }
+  }
+
+  if (sideName === "back") {
+    const mrpVal = String(next.mrp?.value || "").replace(/\s+/g, "");
+    const batchVal = String(next.batch?.value || "");
+    const barcodeVal = String(next.barcode?.value || "").replace(/\s+/g, "");
+
+    // Barcode leaked into MRP -> move to barcode if missing
+    if (/^\d{12,14}$/.test(mrpVal)) {
+      if (isMissingField(next.barcode)) {
+        next.barcode = { ...(next.mrp || {}), source: "back", note: "Moved from MRP (looked like barcode)" };
+      }
+      next.mrp = { ...(next.mrp || {}), value: "", status: "missing", note: "Barcode was detected in MRP box" };
+    }
+
+    // MRP leaked into batch -> move to mrp if missing
+    if (/(â‚¹|rs\.?|mrp)/i.test(batchVal) && /\d/.test(batchVal)) {
+      if (isMissingField(next.mrp)) {
+        next.mrp = { ...(next.batch || {}), source: "back", note: "Moved from Batch (looked like MRP)" };
+      }
+      next.batch = { ...(next.batch || {}), value: "", status: "missing", note: "MRP text was detected in Batch box" };
+    }
+
+    // Non-barcode text in barcode box
+    if (barcodeVal && !/^\d{8,14}$/.test(barcodeVal)) {
+      next.barcode = { ...next.barcode, status: "uncertain", note: "Check barcode digits" };
+    }
+  }
+
+  if (sideName === "front") {
+    const brandVal = String(next.brand?.value || "").trim().toLowerCase();
+    const prodVal = String(next.productName?.value || "").trim().toLowerCase();
+    if (brandVal && prodVal && brandVal === prodVal) {
+      next.productName = {
+        ...next.productName,
+        status: "uncertain",
+        note: "Same as Brand; verify Product Name"
+      };
+    }
+  }
+
+  return next;
+}
+
+
+// === POWERSHELL_OCR_TEXT_FALLBACK ===
+function makeFallbackField(value, source, note) {
+  return {
+    value,
+    status: "uncertain",
+    confidence: 55,
+    source,
+    verified: false,
+    note,
+    evidence: [],
+    guards: [{ name: "ocr-fallback", passed: true, note }]
+  };
+}
+
+export function applyOcrFallback(sideObj = {}, ocrResult = null, sideName = "back") {
+  const next = { ...(sideObj || {}) };
+  const rawText = String(ocrResult?.text || ocrResult?.data?.text || "");
+  if (!rawText.trim()) return next;
+
+  const isEmpty = (f) => !f || f.value === null || f.value === undefined || String(f.value).trim() === "" || f.status === "missing";
+
+  if (sideName === "front") {
+    if (isEmpty(next.mrp)) {
+      const m = rawText.match(/(?:â‚¹|rs\.?|inr|mrp)\s*[:\-]?\s*([1-9][0-9]{0,3}(?:\.[0-9]{1,2})?)\b/i);
+      if (m?.[1]) next.mrp = makeFallbackField(`â‚¹${m[1]}`, "front", "Recovered front price tag from OCR");
+    }
+    if (isEmpty(next.netQuantity)) {
+      const m = rawText.match(/\b(\d+(?:\.\d+)?\s*(?:g|gm|kg|ml))\b/i);
+      if (m?.[1]) next.netQuantity = makeFallbackField(m[1], "front", "Recovered quantity from OCR");
+    }
+  }
+
+  if (sideName === "back") {
+    // FSSAI 14-digit license (never put into barcode)
+    if (isEmpty(next.fssai)) {
+      const m = rawText.match(/(?:fssai|lic\.?\s*no\.?)\s*[:\-]?\s*(\d{14})\b/i);
+      if (m?.[1]) next.fssai = makeFallbackField(m[1], "back", "Recovered FSSAI license from OCR");
+    }
+
+    // Real EAN/UPC barcode (8-13 digits, excluding FSSAI)
+    const fssaiVal = String(next.fssai?.value || "");
+    if (isEmpty(next.barcode)) {
+      const matches = [...rawText.matchAll(/\b(\d{8,13})\b/g)].map((x) => x[1]);
+      const ean = matches.find((d) => d !== fssaiVal && (d.startsWith("890") || d.length === 13 || d.length === 12 || d.length === 8));
+      if (ean) next.barcode = makeFallbackField(ean, "back", "Recovered EAN/UPC barcode from OCR");
+    }
+
+    // Only recover MRP if explicitly labeled (prevents grabbing 0.8g sugar as 084)
+    if (isEmpty(next.mrp)) {
+      const m = rawText.match(/(?:m\.?\s*r\.?\s*p\.?|mrp)\s*[:\-]?\s*(?:â‚¹|rs\.?)?\s*([1-9][0-9]{0,3}(?:\.[0-9]{1,2})?)\b/i);
+      if (m?.[1]) next.mrp = makeFallbackField(`â‚¹${m[1]}`, "back", "Recovered MRP from OCR");
+    }
+
+    // Only recover batch if explicitly labeled (prevents grabbing "1" from "Line 1")
+    if (isEmpty(next.batch)) {
+      const m = rawText.match(/\b(?:batch(?:\s*no\.?)?|lot(?:\s*no\.?)?|b\.?\s*no\.?)\s*[:\-]?\s*([A-Z0-9][A-Z0-9\-/]{2,18})\b/i);
+      if (m?.[1]) next.batch = makeFallbackField(m[1], "back", "Recovered batch code from OCR");
+    }
+  }
+
+  return next;
+}
+
+
+========== src\lib\validators.js ==========
+export function normalizeNumericText(value) {
+  const original = String(value ?? "");
+  const normalized = original.replace(/[Oo]/g, "0").replace(/[Il|]/g, "1");
+  return { value: normalized, corrected: normalized !== original };
+}
+
+export function isValidEan(value) {
+  const digits = String(value ?? "");
+  if (!/^(?:\d{8}|\d{13})$/.test(digits)) return false;
+  const checkDigit = Number(digits.at(-1));
+  const body = digits.slice(0, -1).split("").reverse().map(Number);
+  const sum = body.reduce((total, digit, index) => total + digit * (index % 2 === 0 ? 3 : 1), 0);
+  return (10 - (sum % 10)) % 10 === checkDigit;
+}
+
+export function parseFssai(value) {
+  const normalized = normalizeNumericText(value);
+  const digits = normalized.value.replace(/\D/g, "");
+  return {
+    value: digits || null,
+    valid: /^\d{14}$/.test(digits),
+    corrected: normalized.corrected,
+  };
+}
+
+export function parseDate(value) {
+  const text = String(value ?? "").trim();
+  if (!text) return null;
+  const relative = text.match(/\b(?:best\s*before\b[\s:,-]*)?\d+\s*months?(?:\s+from\s+(?:manufacture|mfg))?/i);
+  if (relative) return relative[0].trim();
+
+  const numeric = text.match(/\b(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})\b/);
+  if (numeric) return numeric[0];
+  const monthYear = text.match(/\b(?:0?[1-9]|1[0-2])[./-]\d{2,4}\b/);
+  if (monthYear) return monthYear[0];
+  const monthName = text.match(/\b(?:\d{1,2}\s+)?(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[a-z]*[ ,/-]+\d{2,4}\b/i);
+  if (monthName) return monthName[0];
+  return null;
+}
+
+export function parseMrp(text) {
+  const match = String(text ?? "").match(/\b(?:mrp|m\.r\.p\.|maximum\s+retail\s+price)\b\s*(?:[:-]\s*)?(?:rs\.?|inr|â‚¹)?\s*([\dOoIl|]{1,6}(?:[.,][\dOoIl|]{1,2})?)/i);
+  if (!match) return null;
+  const normalized = normalizeNumericText(match[1]);
+  return { value: `â‚¹${normalized.value.replace(",", ".")}`, corrected: normalized.corrected };
+}
+
+function alphabeticRatio(value) {
+  const text = String(value ?? "");
+  const countable = text.replace(/\s/g, "");
+  if (!countable.length) return 0;
+  return (text.match(/[a-z]/gi) || []).length / countable.length;
+}
+
+function guardResult(name, passed, note = "", uncertain = false) {
+  return { name, passed, note, uncertain };
+}
+
+export function validateTextValue(value, confidence = null) {
+  const text = String(value ?? "").trim();
+  const ratio = alphabeticRatio(text);
+  const symbolCount = (text.match(/[^a-z0-9\s,.'&()/-]/gi) || []).length;
+  if (text.length < 2 || ratio < 0.45 || symbolCount > Math.max(2, Math.floor(text.length * 0.18))) {
+    return guardResult("readable text", false, "Too little readable text or too many stray symbols.");
+  }
+  if (confidence !== null && confidence < 0.2) {
+    return guardResult("word confidence", false, "Word confidence is too low to keep this value.");
+  }
+  if (confidence === null || confidence < 0.45) {
+    return guardResult("word confidence", true, "Word confidence is limited or unavailable.", true);
+  }
+  return guardResult("readable text", true);
+}
+
+export function validateBrand(value, confidence = null) {
+  const text = String(value ?? "").trim();
+  const words = text.split(/\s+/).filter(Boolean);
+  const generic = /\b(?:organic|natural|healthy|delicious|tasty|new|premium|free|classic|original|spicy|salted|masala|lemon|vanilla|chocolate|cheese|tomato|barbecue|flavou?r|taste|chips|biscuit|cookie|juice|milk|snack|beverage)\b/i;
+  if (text.length < 2 || text.length > 30 || words.length > 3 || words.some((word) => word.length < 2) || alphabeticRatio(text) < 0.7
+    || /[.!?;:]/.test(text) || /\d{2,}/.test(text) || generic.test(text)) {
+    return guardResult("brand format", false, "Text is not a short, distinctive brand-like line.");
+  }
+  if (confidence === null || confidence < 0.35) {
+    return guardResult("brand confidence", false, "Brand line confidence is too low or unavailable.");
+  }
+  const textGuard = validateTextValue(text, confidence);
+  if (!textGuard.passed) return { ...textGuard, name: "brand readability" };
+  if (confidence < 0.65) {
+    return guardResult("brand confidence", true, "Brand line confidence is too limited for a firm reading.", true);
+  }
+  return guardResult("brand format", true);
+}
+
+export function validateProductText(value) {
+  const text = String(value ?? "").trim();
+  const words = text.split(/\s+/).filter(Boolean);
+  if (text.length < 3 || text.length > 60 || words.length > 8 || alphabeticRatio(text) < 0.65
+    || /[.!?;:]/.test(text) || /\d{3,}/.test(text)) {
+    return guardResult("product text", false, "Text is too long, sentence-like, or not mostly alphabetic.");
+  }
+  return guardResult("product text", true);
+}
+
+export function validateCategory(value, score = 0) {
+  const allowed = new Set(["Snacks", "Beverages", "Bakery", "Dairy", "Instant Foods", "Confectionery", "Staples", "Condiments"]);
+  return allowed.has(value) && score >= 1
+    ? guardResult("category keyword", true)
+    : guardResult("category keyword", false, "No supported category keyword matched.");
+}
+
+export function validateNetQuantity(value) {
+  const match = String(value ?? "").match(/^\s*(\d+(?:\.\d+)?)\s*(kg|g|mg|ml|l|litres?|liters?|pcs?|pieces?|units?)\s*$/i);
+  if (!match) return guardResult("quantity format", false, "A number and recognized unit are required.");
+  const amount = Number(match[1]);
+  const unit = match[2].toLowerCase();
+  const limits = { kg: [0.001, 100], g: [0.1, 100000], mg: [1, 1000000], ml: [0.1, 100000], l: [0.001, 100], pcs: [1, 10000], pc: [1, 10000], piece: [1, 10000], pieces: [1, 10000], unit: [1, 10000], units: [1, 10000], litre: [0.001, 100], litres: [0.001, 100], liter: [0.001, 100], liters: [0.001, 100] };
+  const range = limits[unit];
+  return amount >= range[0] && amount <= range[1]
+    ? guardResult("quantity range", true)
+    : guardResult("quantity range", false, "Quantity is outside the plausible range.");
+}
+
+export function validateIngredients(value) {
+  const text = String(value ?? "").trim();
+  const items = text.split(/[,;]+/).map((item) => item.trim()).filter(Boolean);
+  if (items.length < 1 || items.some((item) => alphabeticRatio(item) < 0.55 || /\d{2,}\s*(?:kcal|kj|mg|g)\b/i.test(item))) {
+    return guardResult("ingredient list", false, "Expected at least three readable ingredient items.");
+  }
+  return guardResult("ingredient list", true);
+}
+
+export function validateNutrition({ nutrient, amount, unit, servingBasis }) {
+  const number = Number(String(amount ?? "").replace(",", "."));
+  if (!Number.isFinite(number) || number < 0) return guardResult("nutrition amount", false, "Nutrition amount is not a non-negative number.");
+  const normalizedUnit = String(unit ?? "")
+    .trim()
+    .replace(/\.+$/, "")
+    .replace(/^(?:grams?|gms?|gm)$/i, "g")
+    .replace(/^(?:milligrams?|mgs?)$/i, "mg")
+    .replace(/^(?:micrograms?|mcg|ug|Âµg)$/i, "mcg");
+  const expectedUnit = nutrient === "energy" ? /^(?:kcal|kj)$/i
+    : nutrient === "sodium" ? /^(?:mg|g)$/i
+      : /^g$/i;
+  if (!normalizedUnit) {
+    return { name: "nutrition unit", passed: true, uncertain: true, note: "Unit missing in OCR; inferred from nutrient row." };
+  }
+  if (!expectedUnit.test(normalizedUnit)) {
+    return guardResult("nutrition unit", false, "Unit does not match this nutrition row.");
+  }
+
+  if (/per\s+100\s*(?:g|ml)/i.test(String(servingBasis ?? ""))) {
+    const upper = nutrient === "energy"
+      ? (/kj/i.test(unit) ? 3800 : 900)
+      : nutrient === "sodium"
+        ? (/^g$/i.test(unit) ? 10 : 10000)
+        : 100;
+    if (number > upper) return guardResult("nutrition range", true, "Amount is outside a plausible per-100 range.", true);
+  }
+  if (!servingBasis) return guardResult("nutrition basis", true, "Serving basis is not clear.", true);
+  return guardResult("nutrition row", true);
+}
+
+export function validateAllergens(value, confidence, evidenceText) {
+  if (!/\b(?:contains\b|allergen\s+information\b)/i.test(String(evidenceText ?? ""))) {
+    return guardResult("explicit allergen heading", false, "Allergen text must follow an explicit heading.");
+  }
+  const text = Array.isArray(value) ? value.join(", ") : String(value ?? "");
+  const knownAllergen = /\b(?:milk|dairy|soy|soya|peanut|groundnut|almond|cashew|walnut|hazelnut|pistachio|pecan|macadamia|brazil\s+nuts?|tree\s+nuts?|wheat|gluten|barley|rye|oats|egg|eggs|fish|crustacean|shellfish|shrimp|prawn|sesame|mustard|celery|sulphites?|sulfites?|lupin|mollus[ck]s?|whey|casein|lactose|lecithin|nuts?)/i.test(text);
+  if (!knownAllergen) return guardResult("recognized allergen", false, "No recognizable allergen name follows the explicit heading.");
+  return validateTextValue(text, confidence);
+}
+
+export function validateCompany(value) {
+  const text = String(value ?? "").trim();
+  if (text.length < 3 || text.length > 120 || alphabeticRatio(text) < 0.5
+    || /\b(?:fssai|licen[cs]e|barcode|ean|mrp|rs\.?|inr|energy|protein|carbohydrates?|sugars?|sodium|saturated\s+fat|trans\s+fat|kcal|rda)\b|\b\d{6,}\b|â‚¹/i.test(text)) {
+    return guardResult("company text", false, "Text does not look like a company name.");
+  }
+  if (text.split(/\s+/).length > 18 || /[!?;]/.test(text)) {
+    return guardResult("company shape", false, "Company text is too long or sentence-like.");
+  }
+  return guardResult("company text", true);
+}
+
+export function validateAddress(value) {
+  const text = String(value ?? "").trim();
+  if (text.length < 5 || text.length > 180 || alphabeticRatio(text) < 0.35
+    || /\b(?:fssai|licen[cs]e|barcode|ean|mrp|rs\.?|inr|energy|protein|carbohydrates?|sugars?|sodium|saturated\s+fat|trans\s+fat|kcal|rda)\b|â‚¹/i.test(text)) {
+    return guardResult("address text", false, "Address text is not readable or contains another field type.");
+  }
+  if (/\b\d{6}\b/.test(text)) return guardResult("address evidence", true);
+  if (/\b(?:road|street|lane|nagar|industrial|estate|district|city|village|plot|sector|block|near|market)\b/i.test(text)) {
+    return guardResult("address evidence", true, "Place wording found; no postal code was present.", true);
+  }
+  return guardResult("address evidence", true, "Address lacks a postal code or recognizable place term.", true);
+}
+
+export function validateFssai(value) {
+  return /^\d{14}$/.test(String(value ?? ""))
+    ? guardResult("FSSAI length", true)
+    : guardResult("FSSAI length", true, "Licence number is not exactly 14 digits.", true);
+}
+
+export function validateBarcode(value) {
+  return isValidEan(value)
+    ? guardResult("EAN checksum", true)
+    : guardResult("EAN checksum", true, "Barcode length or checksum did not validate.", true);
+}
+
+export function validateMrp(value) {
+  const match = String(value ?? "").match(/^â‚¹\s*(\d{1,6}(?:\.\d{1,2})?)$/);
+  if (!match || Number(match[1]) <= 0 || Number(match[1]) > 1000000) {
+    return guardResult("price format", false, "A plausible price was not present after the price heading.");
+  }
+  return guardResult("price format", true);
+}
+
+export function validateBatch(value, confidence = null) {
+  const text = String(value ?? "").trim();
+  if (!/^[a-z0-9][a-z0-9/-]{1,19}$/i.test(text)) {
+    return guardResult("batch token", false, "Batch/lot must be a short alphanumeric token.");
+  }
+  if (!/\d/.test(text) && (!/^[A-Z]{3,}$/.test(text) || confidence === null || confidence < 0.7)) {
+    return guardResult("batch evidence", false, "Letters-only batch text is not distinct enough to trust.");
+  }
+  return guardResult("batch token", true);
+}
+
+export function validateDate(value) {
+  const text = String(value ?? "");
+  const relative = text.match(/\b(\d+)\s*months?\s+from\s+(?:manufacture|mfg)\b/i);
+  if (relative) return guardResult("date format", true);
+  const full = text.match(/\b(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})\b/);
+  if (full) {
+    const day = Number(full[1]);
+    const month = Number(full[2]);
+    const year = Number(full[3]);
+    if (month >= 1 && month <= 12 && day >= 1 && day <= new Date(year < 100 ? 2000 + year : year, month, 0).getDate()) {
+      return guardResult("date format", true);
+    }
+    return guardResult("date format", false, "Date components are outside the calendar range.");
+  }
+  const monthYear = text.match(/\b(0?[1-9]|1[0-2])[./-](\d{2,4})\b/);
+  const monthName = text.match(/\b(?:\d{1,2}\s+)?(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[a-z]*[ ,/-]+\d{2,4}\b/i);
+  return monthYear || monthName || parseDate(text)
+    ? guardResult("date format", true)
+    : guardResult("date format", false, "Date or relative best-before wording could not be parsed.");
+}
+
+export function validateStorage(value) {
+  const text = String(value ?? "").trim();
+  if (text.length < 5 || text.length > 180 || alphabeticRatio(text) < 0.5 || text.split(/\s+/).length < 3) {
+    return guardResult("storage text", false, "Storage wording is too short or unreadable.");
+  }
+  return guardResult("storage text", true);
+}
+
+
+
+========== src\pages\OCRAnalyzer.jsx ==========
+import { useEffect, useState } from "react";
+import {
+  Activity, AlertCircle, Barcode, Check, Factory, FileText, Leaf,
+  LoaderCircle, Package, ShieldCheck,
+} from "lucide-react";
+import { makeField, missingField } from "../lib/field.js";
+import { createOcrWorker } from "../lib/ocr.js";
+import { extractBack } from "../lib/backExtractor.js";
+import { extractFront } from "../lib/frontExtractor.js";
+import { applyOcrFallback, repairExtractedSide, sanitizeExtractedSide } from "../lib/extractorUtils.js";
+
+function fieldText(field) {
+  if (!field || field.value === null || field.value === undefined || field.value === "") return "Not detected";
+  if (Array.isArray(field.value)) return field.value.join(", ");
+  if (typeof field.value === "object") {
+    const formatNutritionValue = (value) => [value.amount, value.unit, value.servingBasis].filter(Boolean).join(" ");
+    return [formatNutritionValue(field.value), ...(field.value.additionalValues || []).map(formatNutritionValue)].filter(Boolean).join(" | ");
+  }
+  return String(field.value);
+}
+
+function collectFields(report) {
+  const found = [];
+  for (const [side, fields] of Object.entries(report || {})) {
+    for (const [key, field] of Object.entries(fields || {})) {
+      if (key === "nutrition") {
+        for (const [nutritionKey, nutritionField] of Object.entries(field || {})) {
+          found.push({ key: `${nutritionKey} (${side})`, field: nutritionField });
+        }
+      } else {
+        found.push({ key: `${key} (${side})`, field });
+      }
+    }
+  }
+  return found;
+}
+
+function Section({ icon: Icon, title, children }) {
+  return (
+    <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 sm:p-6">
+      <div className="mb-4 flex items-center gap-3">
+        <div className="rounded-xl bg-emerald-400/10 p-2 text-emerald-400"><Icon size={19} /></div>
+        <h3 className="font-semibold text-white">{title}</h3>
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function FieldEditor({ label, field, onChange, multiline = false }) {
+  const value = field?.value;
+  const initialText = value === null || value === undefined
+    ? ""
+    : Array.isArray(value) ? value.join(", ") : typeof value === "object" ? fieldText(field) : String(value);
+  const missing = field?.status === "missing" || !initialText;
+  const status = missing ? "missing" : field.status;
+  const statusStyles = {
+    detected: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
+    uncertain: "border-amber-500/30 bg-amber-500/10 text-amber-300",
+    missing: "border-slate-700 bg-slate-800 text-slate-400",
+  };
+  const updateValue = (nextValue) => onChange(
+    nextValue.trim()
+      ? makeField({
+        value: nextValue,
+        source: field?.source || "back",
+        uncertain: true,
+        note: "edited by user",
+        evidence: [{ line: nextValue.trim(), index: null, kind: "user" }],
+      })
+      : missingField(field?.source || "back"),
+  );
+  const commonInputClass = "w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-emerald-500";
+
+  return (
+    <div className="border-b border-slate-800 py-3 last:border-0">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-sm text-slate-400">{label}</span>
+        <span className={`rounded-full border px-2 py-0.5 text-[10px] uppercase tracking-wide ${statusStyles[status] || statusStyles.uncertain}`}>
+          {status}
+        </span>
+      </div>
+      {multiline ? (
+        <textarea
+          aria-label={label}
+          className={`${commonInputClass} mt-2 min-h-20 resize-y`}
+          value={initialText}
+          placeholder="Not detected"
+          onChange={(event) => updateValue(event.target.value)}
+        />
+      ) : (
+        <input
+          aria-label={label}
+          className={`${commonInputClass} mt-2`}
+          value={initialText}
+          placeholder="Not detected"
+          onChange={(event) => updateValue(event.target.value)}
+        />
+      )}
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="text-slate-500">
+          Source: {field?.source || "back"}
+          {field?.confidence !== null && field?.confidence !== undefined ? ` | Clarity ${Math.round(field.confidence * 100)}%` : " | Clarity -"}
+          {field?.verified ? " | confirmed" : ""}
+        </span>
+      </div>
+      {field?.evidence?.length > 0 && (
+        <p className="mt-1 break-words text-xs text-slate-500">
+          Taken from: {field.evidence.map((item) => (
+            item.kind === "user" ? `User edit: ${item.line}` : `Line ${Number.isInteger(item.index) ? item.index + 1 : "-"}: ${item.line}`
+          )).join(" | ")}
+        </p>
+      )}
+      {missing && field?.note && <p className="mt-1 text-xs text-slate-400">Why not detected? {field.note}</p>}
+      {!missing && field?.note && <p className="mt-1 text-xs text-amber-300/80">{field.note}</p>}
+    </div>
+  );
+}
+
+function FieldList({ fields, onUpdate, multilineKeys = [] }) {
+  return (
+    <div>
+      {fields.map(([label, field, key]) => (
+        <FieldEditor
+          key={key || label}
+          label={label}
+          field={field}
+          multiline={multilineKeys.includes(key)}
+          onChange={(next) => onUpdate(key, next)}
+        />
+      ))}
+    </div>
+  );
+}
+
+function FrontImagePreview({ file }) {
+  const [previewUrl] = useState(() => URL.createObjectURL(file));
+  useEffect(() => () => URL.revokeObjectURL(previewUrl), [previewUrl]);
+  return <img src={previewUrl} alt="Uploaded front product label" className="max-h-56 w-full rounded-xl bg-slate-950 object-contain" />;
+}
+
+export default function OCRAnalyzer({ front, back }) {
+  const [loading, setLoading] = useState(true);
+  const [progress, setProgress] = useState({ label: "Front image 1/2", percent: 0 });
+  const [error, setError] = useState("");
+  const [report, setReport] = useState(null);
+  const [frontOcr, setFrontOcr] = useState(null);
+  const [backOcr, setBackOcr] = useState(null);
+  useEffect(() => {
+    let cancelled = false;
+    let worker;
+
+    async function analyze() {
+      setLoading(true);
+      setError("");
+      setReport(null);
+      setFrontOcr(null);
+      setBackOcr(null);
+
+      try {
+        worker = await createOcrWorker((value) => {
+          if (!cancelled) setProgress((current) => ({
+            ...current,
+            percent: current.label.startsWith("Front") ? Math.round(value * 50) : 50 + Math.round(value * 50),
+          }));
+        });
+        if (cancelled) return;
+
+        setProgress({ label: "Front image 1/2", percent: 0 });
+        const frontResult = await worker.recognize(front);
+        if (cancelled) return;
+        setFrontOcr(frontResult);
+
+        setProgress({ label: "Back image 2/2", percent: 50 });
+        const backResult = await worker.recognize(back);
+        if (cancelled) return;
+        setBackOcr(backResult);
+        setReport({ front: sanitizeExtractedSide(applyOcrFallback(repairExtractedSide(extractFront(frontResult), "front"), frontResult, "front"), "front"), back: sanitizeExtractedSide(applyOcrFallback(repairExtractedSide(extractBack(backResult), "back"), backResult, "back"), "back") });
+        setProgress({ label: "Back image 2/2", percent: 100 });
+      } catch (analysisError) {
+        if (!cancelled) {
+          setError(`Label analysis failed: ${analysisError instanceof Error ? analysisError.message : String(analysisError)}`);
+        }
+      } finally {
+        if (worker) {
+          try {
+            await worker.terminate();
+          } catch (terminationError) {
+            if (!cancelled) {
+              setError(`Analysis finished, but cleanup failed: ${terminationError instanceof Error ? terminationError.message : String(terminationError)}`);
+            }
+          }
+        }
+        if (!cancelled) setLoading(false);
+      }
+    }
+
+    if (front && back) analyze();
+    return () => { cancelled = true; };
+  }, [front, back]);
+
+  function updateField(side, key, nextField, nutritionKey = null) {
+    setReport((current) => {
+      if (!current) return current;
+      if (nutritionKey) {
+        return { ...current, [side]: { ...current[side], nutrition: { ...current[side].nutrition, [nutritionKey]: nextField } } };
+      }
+      return { ...current, [side]: { ...current[side], [key]: nextField } };
+    });
+  }
+
+  if (loading) {
+    return (
+      <div className="mt-8 rounded-3xl border border-slate-800 bg-slate-900 p-8 text-center sm:p-10">
+        <LoaderCircle className="mx-auto mb-4 animate-spin text-emerald-400" size={38} />
+        <h2 className="text-xl font-semibold text-white">Analyzing your product label</h2>
+        <p className="mt-2 text-sm text-slate-400">Reading your label images...</p>
+        <div className="mx-auto mt-6 h-2 max-w-sm overflow-hidden rounded-full bg-slate-800">
+          <div className="h-full rounded-full bg-emerald-400 transition-all" style={{ width: `${progress.percent}%` }} />
+        </div>
+        <p className="mt-2 text-xs text-slate-500">{progress.label} - {progress.percent}%</p>
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className="mt-8 rounded-2xl border border-red-500/30 bg-red-500/10 p-6 text-left text-red-200">
+        <AlertCircle className="mb-3" />
+        {error}
+      </div>
+    );
+  }
+  if (!report) return null;
+
+  const auditedFields = collectFields(report);
+  const missing = auditedFields.filter(({ field }) => field?.status === "missing");
+  const uncertain = auditedFields.filter(({ field }) => field?.status === "uncertain");
+  const frontFields = [
+    ["Product name", report.front.productName, "productName"],
+    ["Brand", report.front.brand, "brand"],
+    ["Category", report.front.category, "category"],
+    ["Product type", report.front.productType, "productType"],
+    ["Variant / flavour", report.front.variant, "variant"],
+    ["Net quantity (front)", report.front.netQuantity, "netQuantity"],
+    ["Front claims", report.front.frontClaims, "frontClaims"],
+  ];
+  const backFields = [
+    ["Manufacturer", report.back.manufacturer, "manufacturer"],
+    ["Marketer", report.back.marketer, "marketer"],
+    ["Packed by", report.back.packedBy, "packedBy"],
+    ["Address", report.back.address, "address"],
+  ];
+  const complianceFields = [
+    ["Barcode", report.back.barcode, "barcode"],
+    ["MRP", report.back.mrp?.status !== "missing" ? report.back.mrp : (report.front.mrp || report.back.mrp), "mrp"],
+    ["Batch / lot", report.back.batch, "batch"],
+    ["Manufacturing date", report.back.manufacturingDate, "manufacturingDate"],
+    ["Expiry / best before", report.back.expiryDate, "expiryDate"],
+    ["Storage instructions", report.back.storage, "storage"],
+    ["Net quantity (back)", report.back.netQuantity, "netQuantity"],
+  ];
+  const nutritionLabels = {
+    energy: "Energy", protein: "Protein", carbohydrates: "Carbohydrates",
+    totalSugars: "Total sugars", addedSugars: "Added sugars", totalFat: "Total fat",
+    saturatedFat: "Saturated fat", transFat: "Trans fat", sodium: "Sodium",
+  };
+
+  return (
+    <div className="mt-10 space-y-6 text-left">
+      <header className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-[0.2em] text-emerald-400">Analysis complete</p>
+          <h2 className="mt-2 text-2xl font-bold text-white sm:text-3xl">Product Intelligence Report</h2>
+          <p className="mt-1 text-sm text-slate-400">Front and back were processed as independent sources.</p>
+        </div>
+        <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-4 py-2 text-xs font-medium text-emerald-300">Analysis complete</span>
+      </header>
+
+      <div className="grid gap-6 lg:grid-cols-[1.4fr_1fr]">
+        <Section icon={Package} title="Product Overview">
+          <div className="grid gap-5 sm:grid-cols-[minmax(0,1fr)_180px]">
+            <FieldList fields={frontFields} onUpdate={(key, field) => updateField("front", key, field)} multilineKeys={["frontClaims"]} />
+            {front && <FrontImagePreview key={`${front.name}-${front.lastModified}`} file={front} />}
+          </div>
+        </Section>
+        <Section icon={Activity} title="Nutrition Dashboard">
+          <div className="grid gap-2 sm:grid-cols-2">
+            {Object.entries(nutritionLabels).map(([key, label]) => {
+              const field = report.back.nutrition[key];
+              return (
+                <div key={key} className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+                  <FieldEditor label={label} field={field} onChange={(next) => updateField("back", "nutrition", next, key)} />
+                </div>
+              );
+            })}
+          </div>
+        </Section>
+      </div>
+
+      <Section icon={Leaf} title="Ingredient Intelligence">
+        <FieldEditor label="Ingredients" field={report.back.ingredients} multiline onChange={(field) => updateField("back", "ingredients", field)} />
+        <div className="mt-4 grid gap-4 md:grid-cols-2">
+          <FieldEditor label="Explicitly detected allergens" field={report.back.allergensDetected} multiline onChange={(field) => updateField("back", "allergensDetected", field)} />
+          <FieldEditor label="Uncertain / precautionary allergen text" field={report.back.allergensUncertain} multiline onChange={(field) => updateField("back", "allergensUncertain", field)} />
+        </div>
+      </Section>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Section icon={Factory} title="Manufacturer Profile">
+          <FieldList fields={backFields} onUpdate={(key, field) => updateField("back", key, field)} multilineKeys={["address"]} />
+        </Section>
+        <Section icon={Barcode} title="Packaging & Compliance">
+          <FieldList fields={complianceFields} onUpdate={(key, field) => updateField("back", key, field)} multilineKeys={["storage"]} />
+        </Section>
+      </div>
+
+      <Section icon={ShieldCheck} title="Quality & Verification">
+        <div className="grid gap-3 sm:grid-cols-2">
+          {[["Front image clarity", frontOcr?.overallConfidence], ["Back image clarity", backOcr?.overallConfidence]].map(([label, value]) => (
+            <div key={label} className="rounded-xl bg-slate-950/70 p-4">
+              <p className="text-sm text-slate-400">{label}</p>
+              <p className="mt-1 text-lg font-semibold text-white">{value === null || value === undefined ? "-" : `${Math.round(value * 100)}%`}</p>
+            </div>
+          ))}
+        </div>
+        <div className="mt-5 grid gap-5 md:grid-cols-2">
+          <div>
+            <h4 className="mb-2 text-sm font-semibold text-slate-200">Missing fields</h4>
+            <ul className="list-inside list-disc space-y-1 text-sm text-slate-400">{missing.length ? missing.map((item) => <li key={item.key}>{item.key} - {item.field.note || "Heading not found in the text"}</li>) : <li>None</li>}</ul>
+          </div>
+          <div>
+            <h4 className="mb-2 text-sm font-semibold text-slate-200">Uncertain readings</h4>
+            <ul className="list-inside list-disc space-y-1 text-sm text-amber-300">{uncertain.length ? uncertain.map((item) => <li key={item.key}>{item.key}: {fieldText(item.field)}</li>) : <li>None</li>}</ul>
+          </div>
+        </div>
+        <details className="mt-5">
+          <summary className="cursor-pointer text-sm font-medium text-emerald-400">Field-by-field evidence</summary>
+          <div className="mt-3 space-y-3">
+            {auditedFields.map(({ key, field }) => (
+              <div key={key} className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-sm font-medium text-slate-200">{key}</span>
+                  <span className="text-xs uppercase text-slate-400">{field?.status || "missing"}</span>
+                </div>
+                <p className="mt-1 break-words text-xs text-slate-400">{fieldText(field)}</p>
+                {field?.evidence?.length > 0 && (
+                  <p className="mt-1 break-words text-xs text-slate-500">
+                    Taken from: {field.evidence.map((item) => (
+                      item.kind === "user" ? `User edit: ${item.line}` : `Line ${Number.isInteger(item.index) ? item.index + 1 : "-"}: ${item.line}`
+                    )).join(" | ")}
+                  </p>
+                )}
+                {field?.guards?.length > 0 && (
+                  <p className="mt-1 break-words text-xs text-slate-500">
+                    Checks: {field.guards.map((guard) => `${guard.name} ${guard.passed ? "passed" : "failed"}${guard.note ? ` (${guard.note})` : ""}`).join("; ")}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        </details>
+      </Section>
+
+      <div className="rounded-2xl border border-amber-500/20 bg-amber-500/5 p-5">
+        <div className="flex gap-3">
+          <AlertCircle className="shrink-0 text-amber-400" size={20} />
+          <div>
+            <h3 className="font-semibold text-amber-200">Important: verify against original packaging</h3>
+            <p className="mt-1 text-sm leading-6 text-slate-400">Automatic reading can misread text, numbers and units. These readings are not verified product facts. Always compare them with the original packaging.</p>
+          </div>
+        </div>
+      </div>
+
+      <Section icon={FileText} title="Text read from the label">
+        <details>
+          <summary className="cursor-pointer text-sm font-medium text-emerald-400">View text read from the label</summary>
+          <h4 className="mt-5 text-sm font-semibold text-white">Front image</h4>
+          <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-slate-950 p-4 text-xs leading-6 text-slate-400">{frontOcr?.text || "No text detected."}</pre>
+          <h4 className="mt-5 text-sm font-semibold text-amber-300">Front line layout (debug)</h4>
+          <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-slate-950 p-4 text-xs leading-5 text-slate-400">{JSON.stringify((frontOcr?.lines || []).map((line) => ({ index: line.index, text: line.text, confidence: line.confidence, bbox: line.bbox })), null, 2)}</pre>
+          <h4 className="mt-5 text-sm font-semibold text-white">Back image</h4>
+          <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-slate-950 p-4 text-xs leading-6 text-slate-400">{backOcr?.text || "No text detected."}</pre>
+          <h4 className="mt-5 text-sm font-semibold text-amber-300">Back line layout (debug)</h4>
+          <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-slate-950 p-4 text-xs leading-5 text-slate-400">{JSON.stringify((backOcr?.lines || []).map((line) => ({ index: line.index, text: line.text, confidence: line.confidence, bbox: line.bbox })), null, 2)}</pre>
+        </details>
+      </Section>
+    </div>
+  );
+}
+
+
