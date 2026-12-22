@@ -7,6 +7,8 @@
     "tailwindcss": "^4.3.5"
   },
   "scripts": {
-    "server": "node server.js"
-  }
+    "server": "node server.js",
+    "start": "node server.js"
+  },
+  "type": "module"
 }
