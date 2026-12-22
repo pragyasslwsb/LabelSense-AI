@@ -1,4 +1,4 @@
-import express from "express";
+﻿import express from "express";
 import dotenv from "dotenv";
 import { GoogleGenAI } from "@google/genai";
 
@@ -15,6 +15,30 @@ if (!process.env.GEMINI_API_KEY) {
 }
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+async function generateWithRetry(request, maxAttempts = 3) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await ai.models.generateContent(request);
+    } catch (error) {
+      const status = Number(error.status ?? error.code);
+      const message = String(error.message ?? "");
+
+      const retryable =
+        [429, 500, 502, 503, 504].includes(status) ||
+        /UNAVAILABLE|overloaded|high demand|temporarily/i.test(message);
+
+      if (!retryable || attempt === maxAttempts) {
+        throw error;
+      }
+
+      const delay = 1000 * (2 ** (attempt - 1));
+      console.log(`Gemini temporary error. Retry ${attempt + 1}/${maxAttempts} in ${delay}ms`);
+
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+  }
+}
+
 
 app.get("/api/health", (_req, res) => {
   res.json({ ok: true, service: "LabelSense AI assistant" });
@@ -65,7 +89,7 @@ ${safeHistory.map(x => `${x.role}: ${x.text}`).join("\n")}
 User question: ${message.trim()}
 `;
 
-    const response = await ai.models.generateContent({
+    const response = await generateWithRetry({
       model: "gemini-3.5-flash-lite",
       contents: prompt
     });
@@ -121,7 +145,7 @@ Return ONLY valid JSON with these exact keys (use "Not Detected" if not visible)
       });
     }
 
-    const response = await ai.models.generateContent({
+    const response = await generateWithRetry({
       model: "gemini-3.5-flash-lite",
       contents: [{ role: "user", parts }],
       config: { responseMimeType: "application/json" }
